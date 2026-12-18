@@ -67,6 +67,9 @@ struct GridView: View {
     /// Esc flattens the current tile; it stays flat until the pointer leaves it.
     @State private var suppressedID: Int?
     @State private var endGrace: Task<Void, Never>?
+    /// Pointer is on the zoomed copy's action strip: hold the zoom whatever
+    /// else is under the pointer, and ignore the `.ended` a menu hand-off fires.
+    @State private var stripPinned = false
     @State private var keyMonitor: Any?
 
     // Sheets — a hover popover died the moment the pointer moved into it (J
@@ -183,11 +186,19 @@ struct GridView: View {
                                   actions: actions(for: hr, byParent: byParent),
                                   baseFrame: hoveredFrame,
                                   hoverScale: hoverScale, dwellScale: dwellScale,
-                                  anchor: zoomAnchor, zoom: $zoomTarget)
+                                  anchor: zoomAnchor, zoom: $zoomTarget,
+                                  onStripHover: { stripPinned = $0 })
                             // If a child view ever swallows hover, it reports the
                             // pointer too — same space, same handler, same truth.
+                            // The copy owns hover while the pointer is on it, so
+                            // its EXIT is the exit that matters: leaving the copy
+                            // for the sidebar used to be heard by nobody, and the
+                            // dwell crawl ran on to full size (J, 2026-12-18).
                             .onContinuousHover(coordinateSpace: .named("bmzContent")) { phase in
-                                if case .active(let p) = phase { pointerMoved(toContent: p) }
+                                switch phase {
+                                case .active(let p): pointerMoved(toContent: p)
+                                case .ended:         pointerEnded()
+                                }
                             }
                             .id(hr.id)
                             .transition(.opacity)
@@ -229,9 +240,14 @@ struct GridView: View {
     private func pointerMoved(toContent p: CGPoint) {
         endGrace?.cancel(); endGrace = nil
         lastPointer = CGPoint(x: p.x + box.contentOrigin.x, y: p.y + box.contentOrigin.y)
+        if stripPinned, hoveredID != nil { return }
         if let id = hoveredID, let f = box.frames[id] {
-            let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
-            if grown.contains(p) {
+            // The keep zone is the FIRST-stage zoom only (≤ 1.6×), never the
+            // dwell size: at 4× it covered a dozen neighbours, so "moving off"
+            // still counted as "on" and the page kept growing (J, 2026-12-18).
+            // Beyond that zone the tile under the pointer wins, full stop.
+            let keep = Self.scaledRect(f, zoom: hoverScale, anchor: zoomAnchor)
+            if keep.contains(p) {
                 if hoveredFrame != f { hoveredFrame = f }   // scrolled under a still pointer
                 return
             }
@@ -257,15 +273,13 @@ struct GridView: View {
         if hit != hoveredID { setHovered(hit) }
     }
 
+    /// The pointer left the grid (sidebar, toolbar, out the window) or a menu
+    /// took over tracking. Either way the zoom goes after a short grace unless
+    /// a new `.active` arrives first — the old "still inside the grown rect"
+    /// exemption is what left a full-size page parked on screen.
     private func pointerEnded() {
-        guard let vp = lastPointer, let id = hoveredID, let f = box.frames[id] else {
-            scheduleClear(); return
-        }
-        let nearEdge = vp.x < 8 || vp.y < 8
-            || vp.x > viewportSize.width - 8 || vp.y > viewportSize.height - 8
-        let p = CGPoint(x: vp.x - box.contentOrigin.x, y: vp.y - box.contentOrigin.y)
-        let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
-        if nearEdge || !grown.contains(p) { scheduleClear() }
+        if stripPinned, hoveredID != nil { return }   // menu opened from the strip
+        scheduleClear()
     }
 
     private func scheduleClear() {
@@ -646,11 +660,12 @@ struct HoverZoom: View {
     let dwellScale: CGFloat
     let anchor: UnitPoint
     @Binding var zoom: CGFloat
+    var onStripHover: (Bool) -> Void = { _ in }
 
     @State private var dwellTask: Task<Void, Never>?
 
     var body: some View {
-        BookmarkTile(row: row, store: store, showStrip: true, actions: actions)
+        BookmarkTile(row: row, store: store, showStrip: true, actions: actions, onStripHover: onStripHover)
             .frame(width: baseFrame.width, height: baseFrame.height)
             .scaleEffect(zoom, anchor: anchor)
             .shadow(color: .black.opacity(zoom > 1 ? 0.35 : 0), radius: zoom > 1 ? 18 : 0, y: 4)
@@ -665,7 +680,7 @@ struct HoverZoom: View {
                     withAnimation(.easeInOut(duration: 1.6)) { zoom = dwellScale }
                 }
             }
-            .onDisappear { dwellTask?.cancel() }
+            .onDisappear { dwellTask?.cancel(); onStripHover(false) }
     }
 
     /// Picks the scale anchor that keeps the fully-grown tile inside the
@@ -694,6 +709,7 @@ struct BookmarkTile: View {
     /// Grid cells pass false; the zoomed overlay copy passes true.
     let showStrip: Bool
     let actions: BookmarkActions
+    var onStripHover: ((Bool) -> Void)? = nil
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -782,6 +798,7 @@ struct BookmarkTile: View {
         .padding(.vertical, 8)
         .padding(.horizontal, 3)
         .background(.ultraThinMaterial, in: Capsule())
+        .onHover { onStripHover?($0) }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         .padding(.trailing, 4)
     }
