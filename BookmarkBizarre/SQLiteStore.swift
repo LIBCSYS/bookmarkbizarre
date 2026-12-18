@@ -14,12 +14,14 @@ import CryptoKit
 // SQLITE_TRANSIENT forces an immediate copy. Non-negotiable.
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-struct SQLError: Error, CustomStringConvertible {
+struct SQLError: Error, CustomStringConvertible, LocalizedError {
     let message: String
     var description: String { message }
+    var errorDescription: String? { message }
 }
 
-enum ImportError: Error, CustomStringConvertible {
+enum ImportError: Error, CustomStringConvertible, LocalizedError {
+    var errorDescription: String? { description }
     case alreadyImported(existing: LibraryInfo)
     case unreadable(String)
     var description: String {

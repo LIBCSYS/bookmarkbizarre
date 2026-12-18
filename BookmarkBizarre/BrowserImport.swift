@@ -66,6 +66,27 @@ enum BrowserKind: String, CaseIterable {
         }
     }
 
+    /// Vendor download page, for the Open sheet's "available to install"
+    /// group. Safari ships with macOS, so it has none.
+    var downloadURL: URL? {
+        let s: String?
+        switch self {
+        case .chrome:       s = "https://www.google.com/chrome/"
+        case .chromeCanary: s = "https://www.google.com/chrome/canary/"
+        case .chromeBeta:   s = "https://www.google.com/chrome/beta/"
+        case .chromium:     s = "https://www.chromium.org/getting-involved/download-chromium/"
+        case .edge:         s = "https://www.microsoft.com/edge/download"
+        case .brave:        s = "https://brave.com/download/"
+        case .vivaldi:      s = "https://vivaldi.com/download/"
+        case .arc:          s = "https://arc.net/download"
+        case .opera:        s = "https://www.opera.com/download"
+        case .firefox:      s = "https://www.mozilla.org/firefox/new/"
+        case .tor:          s = "https://www.torproject.org/download/"
+        case .safari:       s = nil
+        }
+        return s.flatMap(URL.init(string:))
+    }
+
     var isInstalled: Bool {
         let fm = FileManager.default
         let roots = ["/Applications", "/System/Applications",
@@ -122,11 +143,18 @@ struct BrowserProfile: Identifiable, Hashable {
     }
 }
 
-enum BrowserImportError: Error, CustomStringConvertible {
+enum BrowserImportError: Error, CustomStringConvertible, LocalizedError {
     case needsFullDiskAccess
     case badFormat(String)
+    case emptyProfile
+    // Without this, a banner shows "The operation couldn't be completed.
+    // (BookmarkBizarre.BrowserImportError error 1.)" — the text J saw.
+    var errorDescription: String? { description }
     var description: String {
         switch self {
+        case .emptyProfile:
+            return "this profile has never stored a bookmark (its bookmark file is empty)"
+
         case .needsFullDiskAccess:
             return "Safari bookmarks are protected by macOS. Grant BookmarkBizarre "
                  + "Full Disk Access (System Settings → Privacy & Security → "
@@ -159,7 +187,7 @@ enum BrowserImporter {
             for dir in subdirs
             where dir == base || dir.lastPathComponent == "Default" || dir.lastPathComponent.hasPrefix("Profile ") {
                 let f = dir.appendingPathComponent("Bookmarks")
-                guard fm.fileExists(atPath: f.path) else { continue }
+                guard fm.fileExists(atPath: f.path), fileSize(f) > 0 else { continue }
                 out.append(BrowserProfile(kind: kind, profileName: dir.lastPathComponent,
                                           bookmarkFileURL: f,
                                           readable: fm.isReadableFile(atPath: f.path)))
@@ -175,7 +203,9 @@ enum BrowserImporter {
             let ffDirs = (try? fm.contentsOfDirectory(at: ffRoot, includingPropertiesForKeys: nil)) ?? []
             for dir in ffDirs.sorted(by: { $0.path < $1.path }) {
                 let f = dir.appendingPathComponent("places.sqlite")
-                guard fm.fileExists(atPath: f.path) else { continue }
+                // A fresh, never-used profile ships a 0-byte places.sqlite
+                // (J's "default" profile): no tables, nothing to open.
+                guard fm.fileExists(atPath: f.path), fileSize(f) > 0 else { continue }
                 let raw = dir.lastPathComponent
                 let parts = raw.split(separator: ".", maxSplits: 1)
                 let name = parts.count == 2 ? String(parts[1]) : raw
@@ -210,12 +240,14 @@ enum BrowserImporter {
             data = try readOrExplain(p)
             parsed = try SafariBookmarks.parse(data)
         case .firefox, .tor:
+            guard fileSize(p.bookmarkFileURL) > 0 else { throw BrowserImportError.emptyProfile }
             let snap = try FirefoxPlaces.snapshot(of: p.bookmarkFileURL)
             defer { try? FileManager.default.removeItem(at: snap.dir) }
             data = try Data(contentsOf: snap.db)
             parsed = try FirefoxPlaces.parse(at: snap.db)
         default:   // every Chromium flavour
             data = try readOrExplain(p)
+            guard !data.isEmpty else { throw BrowserImportError.emptyProfile }
             parsed = try ChromiumBookmarks.parse(data)
         }
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -227,6 +259,10 @@ enum BrowserImporter {
             into: directory,
             extraMeta: ["source_kind": p.kind.rawValue,
                         "source_profile": p.profileName])
+    }
+
+    static func fileSize(_ url: URL) -> Int {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
     }
 
     /// How many bookmarks a profile holds right now, for the Open sheet.

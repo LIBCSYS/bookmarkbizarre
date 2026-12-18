@@ -142,7 +142,7 @@ final class LibraryManager: ObservableObject {
         } catch {
             // Safari's TCC denial lands here with the Full Disk Access
             // instructions the data layer wrote; surface it verbatim.
-            fail("Browser pull failed: \(error.localizedDescription)")
+            fail("Could not open \(profile.displayLabel): \(error.localizedDescription)")
         }
     }
 

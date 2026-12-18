@@ -23,6 +23,7 @@ struct OpenSheet: View {
     @State private var profiles: [BrowserProfile] = []
     @State private var counts: [String: Int?] = [:]       // profile id → live count (nil = unreadable)
     @State private var quiet: [BrowserKind] = []           // installed, no bookmark file found
+    @State private var absent: [BrowserKind] = []          // supported, not installed
     @State private var found: [FoundFile] = []
     @State private var searching = false
     @State private var query: NSMetadataQuery?
@@ -112,6 +113,21 @@ struct OpenSheet: View {
                     title: k.displayName,
                     detail: "Installed — no bookmarks saved yet",
                     dim: true, button: nil, action: {})
+            }
+            if !absent.isEmpty {
+                // J (2026-12-18): "let the user know what is available to
+                // download and install" — the rest of the supported list.
+                Text("Also supported, not installed")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    .padding(.top, 6)
+                ForEach(absent, id: \.self) { k in
+                    row(symbol: k.symbolName,
+                        title: k.displayName,
+                        detail: k.downloadURL?.host.map { "Download from \($0)" } ?? "",
+                        dim: true, button: "Get…") {
+                        if let u = k.downloadURL { NSWorkspace.shared.open(u) }
+                    }
+                }
             }
         }
     }
@@ -208,6 +224,7 @@ struct OpenSheet: View {
         profiles = BrowserImporter.detectProfiles()
         let haveData = Set(profiles.map(\.kind))
         quiet = BrowserKind.allCases.filter { $0.isInstalled && !haveData.contains($0) }
+        absent = BrowserKind.allCases.filter { !$0.isInstalled && !haveData.contains($0) && $0.downloadURL != nil }
         // Live counts off the main thread; each lands as it finishes.
         for p in profiles where p.readable {
             Task.detached(priority: .userInitiated) {
