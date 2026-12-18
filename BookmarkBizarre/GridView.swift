@@ -28,7 +28,17 @@ private struct TileFrameKey: PreferenceKey {
 
 /// Reference box so a scroll tick (400 frames changing) does NOT re-render
 /// the grid — only an actual hover change writes @State.
-private final class FrameBox { var frames: [Int: CGRect] = [:] }
+private final class FrameBox {
+    var frames: [Int: CGRect] = [:]          // tile frames, CONTENT space
+    var contentOrigin: CGPoint = .zero       // content's origin in VIEWPORT space (y goes negative as you scroll)
+}
+
+/// Where the scrolled content sits inside the viewport — read off the
+/// content's own frame in the ScrollView's named space.
+private struct ContentOriginKey: PreferenceKey {
+    static var defaultValue: CGPoint = .zero
+    static func reduce(value: inout CGPoint, nextValue: () -> CGPoint) { value = nextValue() }
+}
 
 struct GridView: View {
     let store: any LibraryStore
@@ -46,7 +56,9 @@ struct GridView: View {
 
     // Hover state — see the header comment.
     @State private var box = FrameBox()
+    /// Last pointer position in VIEWPORT space (stable across scrolling).
     @State private var lastPointer: CGPoint?
+    @State private var settleTask: Task<Void, Never>?
     @State private var hoveredID: Int?
     @State private var hoveredFrame: CGRect = .zero
     @State private var zoomTarget: CGFloat = 1
@@ -130,40 +142,60 @@ struct GridView: View {
                     }
                 }
                 .padding(12)
+                .coordinateSpace(name: "bmzContent")
+                // The one hover source, in CONTENT space (what the tiles measure in).
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    switch phase {
+                    case .active(let p): pointerMoved(toContent: p)
+                    case .ended:         pointerEnded()
+                    }
+                }
+                .onPreferenceChange(TileFrameKey.self) { box.frames = $0 }
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: ContentOriginKey.self,
+                                           value: g.frame(in: .named("bmzViewport")).origin)
+                })
+                .onPreferenceChange(ContentOriginKey.self) { origin in
+                    box.contentOrigin = origin
+                    // Scrolling slides tiles under a still pointer. Re-evaluate
+                    // once the wheel settles — not per tick, or every tile that
+                    // passes under the pointer would balloon mid-scroll.
+                    settleTask?.cancel()
+                    settleTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(160))
+                        guard !Task.isCancelled, let p = lastPointer else { return }
+                        // J (2026-12-18): "keep the focus where the mouse is, and
+                        // that is what should resolve." After a scroll the tile
+                        // under the pointer wins outright — the sticky grown-rect
+                        // rule is for pointer travel, not for content sliding by.
+                        resolveUnderPointer(content: CGPoint(x: p.x - box.contentOrigin.x,
+                                                             y: p.y - box.contentOrigin.y))
+                    }
+                }
+                // The zoom layer lives INSIDE the scroll content: anything drawn
+                // over the ScrollView from outside swallows the scroll wheel (J
+                // could never scroll — the pointer is always on a tile). In here
+                // the wheel reaches the scroller, and the copy still draws above
+                // every cell because it is the content's overlay.
+                .overlay(alignment: .topLeading) {
+                    if let hr = hoveredRow {
+                        HoverZoom(row: hr, store: store,
+                                  actions: actions(for: hr, byParent: byParent),
+                                  baseFrame: hoveredFrame,
+                                  hoverScale: hoverScale, dwellScale: dwellScale,
+                                  anchor: zoomAnchor, zoom: $zoomTarget)
+                            // If a child view ever swallows hover, it reports the
+                            // pointer too — same space, same handler, same truth.
+                            .onContinuousHover(coordinateSpace: .named("bmzContent")) { phase in
+                                if case .active(let p) = phase { pointerMoved(toContent: p) }
+                            }
+                            .id(hr.id)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.12), value: hoveredID)
             }
             .coordinateSpace(name: "bmzViewport")
-            // The one hover source. .local here == the "bmzViewport" space the
-            // tiles measure themselves in (same view, no layout in between).
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case .active(let p): pointerMoved(to: p)
-                case .ended:         pointerEnded()
-                }
-            }
-            .onPreferenceChange(TileFrameKey.self) { frames in
-                box.frames = frames
-                // Scrolling moves tiles under a still pointer: re-evaluate.
-                if let p = lastPointer { pointerMoved(to: p) }
-            }
-            // The zoom layer: drawn above the entire ScrollView, so no grid
-            // cell can ever stack in front of the enlarged page.
-            .overlay(alignment: .topLeading) {
-                if let hr = hoveredRow {
-                    HoverZoom(row: hr, store: store,
-                              actions: actions(for: hr, byParent: byParent),
-                              baseFrame: hoveredFrame,
-                              hoverScale: hoverScale, dwellScale: dwellScale,
-                              anchor: zoomAnchor, zoom: $zoomTarget)
-                        // If a child view ever swallows hover, it reports the
-                        // pointer too — same space, same handler, same truth.
-                        .onContinuousHover(coordinateSpace: .named("bmzViewport")) { phase in
-                            if case .active(let p) = phase { pointerMoved(to: p) }
-                        }
-                        .id(hr.id)
-                        .transition(.opacity)
-                }
-            }
-            .animation(.easeOut(duration: 0.12), value: hoveredID)
             .safeAreaInset(edge: .bottom) { bottomBar }
             .onChange(of: vp.size, initial: true) { _, s in viewportSize = s }
         }
@@ -191,12 +223,12 @@ struct GridView: View {
 
     // MARK: - Hover engine
 
-    /// Pointer at `p` (grid coordinates). Keep the current zoom while the
+    /// Pointer at `p` (CONTENT coordinates). Keep the current zoom while the
     /// pointer is anywhere inside its GROWN rect; otherwise whichever tile
     /// is under the pointer wins; otherwise nothing.
-    private func pointerMoved(to p: CGPoint) {
+    private func pointerMoved(toContent p: CGPoint) {
         endGrace?.cancel(); endGrace = nil
-        lastPointer = p
+        lastPointer = CGPoint(x: p.x + box.contentOrigin.x, y: p.y + box.contentOrigin.y)
         if let id = hoveredID, let f = box.frames[id] {
             let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
             if grown.contains(p) {
@@ -217,12 +249,21 @@ struct GridView: View {
     /// real exit — last point near the viewport edge, or outside the grown
     /// tile — clears the zoom, and only after a short grace so a hand-off
     /// can never flicker.
+    /// Whichever tile contains `p` (CONTENT space) becomes the zoom, or none.
+    /// No stickiness: used when the content moved under a still pointer.
+    private func resolveUnderPointer(content p: CGPoint) {
+        endGrace?.cancel(); endGrace = nil
+        let hit = box.frames.first { $0.value.contains(p) }?.key
+        if hit != hoveredID { setHovered(hit) }
+    }
+
     private func pointerEnded() {
-        guard let p = lastPointer, let id = hoveredID, let f = box.frames[id] else {
+        guard let vp = lastPointer, let id = hoveredID, let f = box.frames[id] else {
             scheduleClear(); return
         }
-        let nearEdge = p.x < 8 || p.y < 8
-            || p.x > viewportSize.width - 8 || p.y > viewportSize.height - 8
+        let nearEdge = vp.x < 8 || vp.y < 8
+            || vp.x > viewportSize.width - 8 || vp.y > viewportSize.height - 8
+        let p = CGPoint(x: vp.x - box.contentOrigin.x, y: vp.y - box.contentOrigin.y)
         let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
         if nearEdge || !grown.contains(p) { scheduleClear() }
     }
@@ -242,7 +283,9 @@ struct GridView: View {
         hoveredID = id
         if let id, let f = box.frames[id] {
             hoveredFrame = f
-            zoomAnchor = HoverZoom.edgeAwareAnchor(frame: f, viewport: viewportSize, zoom: dwellScale)
+            // Edge-awareness is about the VIEWPORT's edges, so convert first.
+            let inViewport = f.offsetBy(dx: box.contentOrigin.x, dy: box.contentOrigin.y)
+            zoomAnchor = HoverZoom.edgeAwareAnchor(frame: inViewport, viewport: viewportSize, zoom: dwellScale)
         }
     }
 
@@ -667,7 +710,7 @@ struct BookmarkTile: View {
         .background(GeometryReader { geo in
             // Frame reporter — the grid's hover engine hit-tests against these.
             Color.clear.preference(key: TileFrameKey.self,
-                                   value: [row.id: geo.frame(in: .named("bmzViewport"))])
+                                   value: [row.id: geo.frame(in: .named("bmzContent"))])
         })
         .onTapGesture { actions.open() }
         .contextMenu { actions.menu }

@@ -1,6 +1,7 @@
 // render_icon.swift — the Bookmark Bizarre artwork → every PNG the macOS
 // AppIcon set needs (+ Contents.json), and a Logo.imageset for in-app use.
-// Source is design/BookmarkBizarre_logo.webp (J's engraving, 2026-12-18);
+// Icon AND logo source: design/BookmarkBizarre_logo_drawer.webp (J, 2026-12-18:
+// "use this as the logo" … "change the app icon"). The eye (BookmarkBizarre_logo.webp) is retired.
 // AppKit reads webp natively, so no Homebrew/Python dependency.
 //
 //   design/render_icon.sh            (compiles + runs this)
@@ -11,16 +12,17 @@
 import AppKit
 
 let args = CommandLine.arguments
-guard args.count == 4 else {
-    FileHandle.standardError.write("usage: render_icon <art image> <AppIcon.appiconset dir> <Logo.imageset dir>\n".data(using: .utf8)!)
+guard args.count == 5 else {
+    FileHandle.standardError.write("usage: render_icon <icon art> <logo art> <AppIcon.appiconset dir> <Logo.imageset dir>\n".data(using: .utf8)!)
     exit(2)
 }
 let artURL = URL(fileURLWithPath: args[1])
-let iconDir = URL(fileURLWithPath: args[2], isDirectory: true)
-let logoDir = URL(fileURLWithPath: args[3], isDirectory: true)
+let logoURL = URL(fileURLWithPath: args[2])
+let iconDir = URL(fileURLWithPath: args[3], isDirectory: true)
+let logoDir = URL(fileURLWithPath: args[4], isDirectory: true)
 
-guard let art = NSImage(contentsOf: artURL) else {
-    FileHandle.standardError.write("cannot load \(artURL.path)\n".data(using: .utf8)!)
+guard let art = NSImage(contentsOf: artURL), let logoArt = NSImage(contentsOf: logoURL) else {
+    FileHandle.standardError.write("cannot load \(artURL.path) or \(logoURL.path)\n".data(using: .utf8)!)
     exit(1)
 }
 
@@ -41,13 +43,13 @@ func canvas(_ pixels: Int, draw: (NSRect) -> Void) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
-/// Fit `art` inside `rect` preserving aspect, centered.
-func drawArt(in rect: NSRect) {
-    let s = art.size
+/// Fit `image` inside `rect` preserving aspect, centered.
+func drawArt(_ image: NSImage = art, in rect: NSRect) {
+    let s = image.size
     let k = min(rect.width / s.width, rect.height / s.height)
     let w = s.width * k, h = s.height * k
-    art.draw(in: NSRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h),
-             from: .zero, operation: .sourceOver, fraction: 1)
+    image.draw(in: NSRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h),
+               from: .zero, operation: .sourceOver, fraction: 1)
 }
 
 func iconPNG(pixels: Int) -> Data {
@@ -89,10 +91,11 @@ var contents: [String: Any] = ["images": images, "info": ["author": "xcode", "ve
 try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted, .sortedKeys])
     .write(to: iconDir.appendingPathComponent("Contents.json"))
 
-// Logo imageset: the bare artwork with alpha, 512pt @1x/@2x, for the welcome view and About.
+// Logo imageset: the drawer artwork (J, 2026-12-18 — "use this as the logo") with
+// alpha, 512pt @1x/@2x, for the welcome view and About. The eye stays the icon.
 for (scale, px) in [(1, 512), (2, 1024)] {
     let name = "logo\(scale == 2 ? "@2x" : "").png"
-    try canvas(px) { full in drawArt(in: full) }.write(to: logoDir.appendingPathComponent(name))
+    try canvas(px) { full in drawArt(logoArt, in: full) }.write(to: logoDir.appendingPathComponent(name))
     print("\(name)  \(px)px")
 }
 contents = ["images": [["idiom": "universal", "scale": "1x", "filename": "logo.png"],
