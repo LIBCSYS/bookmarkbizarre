@@ -138,6 +138,13 @@ struct BrowserProfile: Identifiable, Hashable {
     /// "Chrome — Default" reads like a warning, not a name.
     var displayLabel: String {
         if kind == .safari { return "Safari" }
+        // Firefox-family profile names mean something ("dev-edition-default",
+        // "default-release-1"): three rows that all say "Firefox" told J
+        // nothing. Only the stock names collapse to the bare browser name.
+        if kind.firefoxRoot != nil {
+            return ["default", "default-release"].contains(profileName)
+                ? kind.displayName : "\(kind.displayName) — \(profileName)"
+        }
         return (profileName == "Default" || !profileName.hasPrefix("Profile ")) ? kind.displayName
                                         : "\(kind.displayName) — \(profileName)"
     }
