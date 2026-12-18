@@ -14,6 +14,27 @@ enum Headless {
     /// never returns.
     static func runIfNeeded() {
         let args = CommandLine.arguments
+        if let lp = args.firstIndex(of: "--list-profiles") {
+            // Diagnostic: what the Open sheet would list, written to a file so
+            // it can be run under the GUI app's own identity via `open --args`
+            // (a terminal launch inherits the terminal's permissions and lies).
+            var out = "home=\(FileManager.default.homeDirectoryForCurrentUser.path)\n"
+            for k in BrowserKind.allCases { out += "installed \(k.rawValue)=\(k.isInstalled)\n" }
+            for p in BrowserImporter.detectProfiles() {
+                let n = p.readable ? BrowserImporter.quickCount(p).map(String.init) ?? "nil" : "-"
+                out += "profile \(p.kind.rawValue) '\(p.profileName)' readable=\(p.readable) size=\(BrowserImporter.fileSize(p.bookmarkFileURL)) count=\(n) path=\(p.bookmarkFileURL.path)\n"
+            }
+            let appSupport = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            for rel in ["Google/Chrome", "BraveSoftware/Brave-Browser", "Firefox/Profiles", "Google/Chrome Canary"] {
+                do { let items = try FileManager.default.contentsOfDirectory(atPath: appSupport.appendingPathComponent(rel).path)
+                     out += "dir \(rel): \(items.count) entries\n" }
+                catch { out += "dir \(rel): ERROR \(error.localizedDescription)\n" }
+            }
+            if let o = args.firstIndex(of: "--out"), args.count > o + 1 {
+                try? out.write(toFile: args[o + 1], atomically: true, encoding: .utf8)
+            } else { print(out) }
+            exit(0)
+        }
         let fileFlag = args.firstIndex(of: "--import")
         let browserFlag = args.firstIndex(of: "--import-browser")
         guard let flag = fileFlag ?? browserFlag else { return }

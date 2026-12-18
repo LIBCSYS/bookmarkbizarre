@@ -72,7 +72,7 @@ struct OpenSheet: View {
     private var footer: some View {
         HStack {
             Button {
-                startSearch()
+                load()
             } label: {
                 Label(searching ? "Searching…" : "Search This Mac Again", systemImage: "magnifyingglass")
             }
@@ -98,14 +98,32 @@ struct OpenSheet: View {
             if profiles.isEmpty && quiet.isEmpty {
                 Text("No browsers found.").foregroundStyle(.secondary)
             }
+            if profiles.contains(where: { $0.blocked || !$0.readable }) {
+                // The fix, where the problem shows. A grey row with no way
+                // forward is what J hit on 2026-12-18.
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield").foregroundStyle(.orange)
+                    Text("macOS is blocking this app from some browsers' bookmarks. Grant Full Disk Access to BookmarkBizarre, then press Search This Mac Again.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Open Settings…") { NSWorkspace.shared.open(BrowserImporter.fullDiskAccessSettingsURL) }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
             ForEach(profiles) { p in
                 row(symbol: p.kind.symbolName,
                     title: p.displayLabel,
                     detail: detail(for: p),
                     dim: !p.readable,
-                    button: "Open") {
-                    manager.importBrowser(p)
-                    dismiss()
+                    button: (p.blocked || !p.readable) ? "Grant Access…" : "Open") {
+                    if p.blocked || !p.readable {
+                        NSWorkspace.shared.open(BrowserImporter.fullDiskAccessSettingsURL)
+                    } else {
+                        manager.importBrowser(p)
+                        dismiss()
+                    }
                 }
             }
             ForEach(quiet, id: \.self) { k in
@@ -133,8 +151,8 @@ struct OpenSheet: View {
     }
 
     private func detail(for p: BrowserProfile) -> String {
-        if !p.readable {
-            return p.kind == .safari ? "Needs Full Disk Access — click Open for the steps" : "Not readable"
+        if p.blocked || !p.readable {
+            return "macOS is blocking access — grant Full Disk Access, then come back here"
         }
         let when = (try? p.bookmarkFileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
             .map { " · updated " + Self.date($0) } ?? ""

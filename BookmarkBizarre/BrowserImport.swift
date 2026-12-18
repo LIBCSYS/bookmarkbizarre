@@ -131,6 +131,9 @@ struct BrowserProfile: Identifiable, Hashable {
     let profileName: String     // "Default", "Profile 2", "default-release"…
     let bookmarkFileURL: URL
     let readable: Bool          // open-probe result; false = show why, don't crash
+    /// macOS refused to list the browser's data folder at all (TCC). The row
+    /// exists so the user learns WHY nothing shows, and gets the fix.
+    var blocked: Bool = false
 
     var id: String { bookmarkFileURL.path }
 
@@ -141,6 +144,7 @@ struct BrowserProfile: Identifiable, Hashable {
         // Firefox-family profile names mean something ("dev-edition-default",
         // "default-release-1"): three rows that all say "Firefox" told J
         // nothing. Only the stock names collapse to the bare browser name.
+        if blocked { return kind.displayName }
         if kind.firefoxRoot != nil {
             return ["default", "default-release"].contains(profileName)
                 ? kind.displayName : "\(kind.displayName) — \(profileName)"
@@ -163,7 +167,7 @@ enum BrowserImportError: Error, CustomStringConvertible, LocalizedError {
             return "this profile has never stored a bookmark (its bookmark file is empty)"
 
         case .needsFullDiskAccess:
-            return "Safari bookmarks are protected by macOS. Grant BookmarkBizarre "
+            return "macOS is blocking access to this browser's bookmarks. Grant BookmarkBizarre "
                  + "Full Disk Access (System Settings → Privacy & Security → "
                  + "Full Disk Access), then try again."
         case .badFormat(let why):
@@ -190,6 +194,7 @@ enum BrowserImporter {
         for kind in BrowserKind.allCases {
             guard let rel = kind.chromiumRoot else { continue }
             let base = appSupport.appendingPathComponent(rel)
+            if let blocked = blockedRow(kind, root: base) { out.append(blocked); continue }
             let subdirs = ((try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []) + [base]
             for dir in subdirs
             where dir == base || dir.lastPathComponent == "Default" || dir.lastPathComponent.hasPrefix("Profile ") {
@@ -207,6 +212,7 @@ enum BrowserImporter {
         for kind in BrowserKind.allCases {
             guard let rel = kind.firefoxRoot else { continue }
             let ffRoot = appSupport.appendingPathComponent(rel)
+            if let blocked = blockedRow(kind, root: ffRoot) { out.append(blocked); continue }
             let ffDirs = (try? fm.contentsOfDirectory(at: ffRoot, includingPropertiesForKeys: nil)) ?? []
             for dir in ffDirs.sorted(by: { $0.path < $1.path }) {
                 let f = dir.appendingPathComponent("places.sqlite")
@@ -247,8 +253,13 @@ enum BrowserImporter {
             data = try readOrExplain(p)
             parsed = try SafariBookmarks.parse(data)
         case .firefox, .tor:
+            if p.blocked { throw BrowserImportError.needsFullDiskAccess }
             guard fileSize(p.bookmarkFileURL) > 0 else { throw BrowserImportError.emptyProfile }
-            let snap = try FirefoxPlaces.snapshot(of: p.bookmarkFileURL)
+            let snap: (dir: URL, db: URL)
+            do { snap = try FirefoxPlaces.snapshot(of: p.bookmarkFileURL) }
+            catch let e as NSError where e.code == NSFileReadNoPermissionError || (e.domain == NSPOSIXErrorDomain && e.code == 1) {
+                throw BrowserImportError.needsFullDiskAccess
+            }
             defer { try? FileManager.default.removeItem(at: snap.dir) }
             data = try Data(contentsOf: snap.db)
             parsed = try FirefoxPlaces.parse(at: snap.db)
@@ -266,6 +277,26 @@ enum BrowserImporter {
             into: directory,
             extraMeta: ["source_kind": p.kind.rawValue,
                         "source_profile": p.profileName])
+    }
+
+    /// macOS (15+) fences other browsers' data folders behind Full Disk
+    /// Access. A GUI launch of this app gets EPERM on the folder listing while
+    /// a terminal launch sails through on the terminal's grant — which is
+    /// exactly how J saw grey rows after a scripted pull had worked.
+    /// Returns a blocked row when the folder exists but cannot be listed.
+    static func blockedRow(_ kind: BrowserKind, root: URL) -> BrowserProfile? {
+        var isDir: ObjCBool = false
+        // Under a TCC denial fileExists can lie; stat the parent instead.
+        let parentListing = (try? FileManager.default.contentsOfDirectory(
+            atPath: root.deletingLastPathComponent().path)) ?? []
+        let present = FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir)
+            || parentListing.contains(root.lastPathComponent)
+        guard present else { return nil }
+        do { _ = try FileManager.default.contentsOfDirectory(atPath: root.path); return nil }
+        catch let e as NSError where e.code == NSFileReadNoPermissionError || e.domain == NSPOSIXErrorDomain && e.code == 1 {
+            return BrowserProfile(kind: kind, profileName: "blocked", bookmarkFileURL: root,
+                                  readable: false, blocked: true)
+        } catch { return nil }
     }
 
     static func fileSize(_ url: URL) -> Int {
@@ -291,14 +322,22 @@ enum BrowserImporter {
     }
 
     private static func readOrExplain(_ p: BrowserProfile) throws -> Data {
+        if p.blocked { throw BrowserImportError.needsFullDiskAccess }
         do { return try Data(contentsOf: p.bookmarkFileURL) }
-        catch {
-            // Safari's failure here is almost never "file missing" — it is
-            // TCC saying no. Name the fix, not the errno.
-            if p.kind == .safari { throw BrowserImportError.needsFullDiskAccess }
-            throw ImportError.unreadable(error.localizedDescription)
+        catch let e as NSError {
+            // A permission failure is TCC saying no, for ANY browser since
+            // macOS 15 — name the fix, not the errno.
+            if p.kind == .safari || e.code == NSFileReadNoPermissionError
+                || (e.domain == NSPOSIXErrorDomain && e.code == 1) {
+                throw BrowserImportError.needsFullDiskAccess
+            }
+            throw ImportError.unreadable(e.localizedDescription)
         }
     }
+
+    /// Deep link to the Full Disk Access pane.
+    static let fullDiskAccessSettingsURL =
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 }
 
 // MARK: - Shared collector
