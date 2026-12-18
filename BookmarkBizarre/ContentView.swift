@@ -304,7 +304,20 @@ struct LibraryDetailView: View {
     @Binding var folderID: Int?
     let folderRows: [FolderRow]
     @EnvironmentObject private var manager: LibraryManager
+    @ObservedObject private var scan = ScanState.shared
     @State private var store: (any LibraryStore)?
+
+    /// Everything in the current scope: the selected folder and its
+    /// subfolders, or the whole library when none is selected.
+    private func startScan() {
+        guard let store else { return }
+        let scope: FolderScope = folderID.map { .folder($0) } ?? .all
+        let label = folderID.flatMap { id in folderRows.first { $0.id == id }?.name } ?? "whole library"
+        let rows = (try? store.bookmarks(search: "", scope: scope, limit: 1_000_000, offset: 0)) ?? []
+        ThumbnailProvider.shared.scan(rows: rows, label: label)
+        if rows.isEmpty { manager.notice("Nothing to scan here") }
+        else if !ScanState.shared.running { manager.notice("Every page here already has a picture") }
+    }
 
     var body: some View {
         Group {
@@ -330,15 +343,42 @@ struct LibraryDetailView: View {
         .searchable(text: $search, placement: .toolbar, prompt: "Search whole file")
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Picker("View", selection: $mode) {
-                    ForEach(DetailMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
+                HStack(spacing: 14) {
+                    Picker("View", selection: $mode) {
+                        ForEach(DetailMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    // Scan = capture every page in the current folder (or the
+                    // whole library) ahead of scrolling; Stop Scan drains it.
+                    if scan.running {
+                        Button {
+                            ThumbnailProvider.shared.stopScan()
+                        } label: {
+                            Label("Stop Scan", systemImage: "stop.fill")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .help("Stop capturing pages")
+                        Text("\(scan.done)/\(scan.total) · \(scan.label)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            startScan()
+                        } label: {
+                            Label("Scan", systemImage: "camera.viewfinder")
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .disabled(store == nil)
+                        .help("Capture a picture of every page in this folder, or the whole library")
                     }
                 }
-                .pickerStyle(.segmented)
             }
         }
         .navigationTitle(library.name)
+        .onChange(of: library.id) { _, _ in ThumbnailProvider.shared.stopScan() }
         .task(id: library.id) {
             do {
                 store = try openLibrary(at: library.fileURL)

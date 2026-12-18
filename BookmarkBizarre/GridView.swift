@@ -49,6 +49,10 @@ struct GridView: View {
     @EnvironmentObject private var manager: LibraryManager
 
     @State private var rows: [BookmarkRow] = []
+    /// How many of the loaded rows already have a real page picture
+    /// (J, 2026-12-18: "a status bar to show how many pages have completed").
+    @State private var captured = 0
+    @ObservedObject private var scan = ScanState.shared
     @State private var total = 0
     /// False until the first load lands — the empty-folder message must not
     /// flash during the 250 ms debounce on every library open.
@@ -208,6 +212,9 @@ struct GridView: View {
             }
             .coordinateSpace(name: "bmzViewport")
             .safeAreaInset(edge: .bottom) { bottomBar }
+            .onChange(of: rows.map(\.id), initial: true) { _, _ in recount() }
+            .onChange(of: scan.done) { _, _ in recount() }
+            .onChange(of: scan.running) { _, _ in recount() }
             .onChange(of: vp.size, initial: true) { _, s in viewportSize = s }
         }
         .task(id: "\(search)|\(folderID.map(String.init) ?? "top")") {
@@ -384,7 +391,20 @@ struct GridView: View {
             Text(countLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if total > 0 {
+            if scan.running {
+                // Live scan progress: enumerable, so a real bar, not a spinner.
+                ProgressView(value: Double(scan.done), total: Double(max(scan.total, 1)))
+                    .frame(width: 160)
+                    .controlSize(.small)
+                Text("\(scan.done) of \(scan.total) captured · \(scan.label)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if !rows.isEmpty {
+                Text("·  \(captured) of \(rows.count) shown have pictures")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if total > 0 && !scan.running {
                 Text("·  right-click a page to copy, move, rename or delete it  ·  Esc flattens the zoom")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
@@ -405,6 +425,11 @@ struct GridView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(.bar)
+    }
+
+    private func recount() {
+        let p = ThumbnailProvider.shared
+        captured = rows.reduce(0) { $0 + (p.hasPicture(for: $1) ? 1 : 0) }
     }
 
     private var countLine: String {
@@ -490,6 +515,7 @@ struct BookmarkActions {
 
     @ViewBuilder var menu: some View {
         Button("Open in Browser", systemImage: "safari") { open() }
+        Button("Recapture Page", systemImage: "arrow.clockwise") { ThumbnailProvider.shared.recapture(row) }
         Divider()
         Button("Copy URL", systemImage: "link") { copy(row.url) }
         Button("Copy Title", systemImage: "textformat") { copy(displayTitle) }

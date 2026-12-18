@@ -15,10 +15,32 @@ import CryptoKit
 // all three capture slots doing it.
 // ============================================================================
 
+/// What the toolbar's Scan / Stop Scan shows. One scan at a time.
+@MainActor final class ScanState: ObservableObject {
+    static let shared = ScanState()
+    @Published var running = false
+    @Published var total = 0
+    @Published var done = 0
+    @Published var label = ""
+    /// Bumped per page key by Recapture; a tile whose stamp changes re-asks.
+    @Published var stamps: [String: Int] = [:]
+}
+
+/// What a capture actually got. A bot-check interstitial ("Just a moment…",
+/// "Verify you are human") is shown but never saved: J, 2026-12-18, "when a
+/// site is checking to see if it's really [me] it stays there until I click".
+enum CaptureVerdict { case page, botCheck }
+
 @MainActor
 final class ThumbnailProvider {
 
     static let shared = ThumbnailProvider()
+    /// Keys queued by Scan (J, 2026-12-18: "a scan and a stop scan button").
+    /// Scan items outlive folder changes; Stop removes exactly these.
+    private var scanKeys: Set<String> = []
+    /// Bot-check captures: in memory for this session, never on disk, so the
+    /// next launch (or Recapture) tries the real page again.
+    private var provisional: Set<String> = []
 
     /// Bounded by cost (bytes), not count: 600 uncapped 800×600 captures was
     /// ~1.1 GB before the old wholesale purge. Disk keeps evicted ones one read away.
@@ -82,27 +104,101 @@ final class ThumbnailProvider {
         }
     }
 
+    // MARK: - Scan (toolbar)
+
+    /// Capture every page in `rows` that has no picture yet, ahead of
+    /// scrolling. Same rules as a tile request: VPN-flagged and non-web
+    /// pages are never fetched. Pages already on disk cost nothing.
+    func scan(rows: [BookmarkRow], label: String) {
+        stopScan()
+        var pending: [(key: String, url: URL)] = []
+        for row in rows where !row.requiresVPN {
+            guard let url = URL(string: row.url), let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { continue }
+            let key = Self.cacheKey(row.normURL)
+            if provisional.contains(key) { memory.removeObject(forKey: key as NSString); provisional.remove(key) }
+            else if memory.object(forKey: key as NSString) != nil || failed.contains(key) || diskHas(key) { continue }
+            if scanKeys.contains(key) { continue }
+            scanKeys.insert(key)
+            pending.append((key, url))
+        }
+        let st = ScanState.shared
+        st.label = label; st.total = pending.count; st.done = 0; st.running = !pending.isEmpty
+        for item in pending { enqueue(key: item.key, url: item.url) }
+    }
+
+    /// Drop every scan item that no tile is also waiting on: queued ones go,
+    /// in-flight ones are aborted. Tile-driven captures continue untouched.
+    func stopScan() {
+        queue.removeAll { scanKeys.contains($0.key) && waiters[$0.key] == nil }
+        for (key, job) in active where scanKeys.contains(key) && waiters[key] == nil {
+            job.cancel()
+            active[key] = nil
+        }
+        scanKeys.removeAll()
+        ScanState.shared.running = false
+        pump()
+    }
+
+    /// Does this page already have a real picture (memory or disk)? Cheap:
+    /// a cache probe and one stat. Drives the "N of M have pictures" count.
+    func hasPicture(for row: BookmarkRow) -> Bool {
+        let key = Self.cacheKey(row.normURL)
+        if provisional.contains(key) { return false }
+        return memory.object(forKey: key as NSString) != nil || diskHas(key)
+    }
+
+    /// Throw away whatever we have for this page and fetch it again
+    /// (context menu "Recapture Page"). Clears the failed mark too, so a
+    /// page that was down earlier gets another chance.
+    func recapture(_ row: BookmarkRow) {
+        let key = Self.cacheKey(row.normURL)
+        memory.removeObject(forKey: key as NSString)
+        failed.remove(key)
+        provisional.remove(key)
+        let file = BMZ.thumbnailDirectory.appendingPathComponent(key + ".png")
+        try? FileManager.default.removeItem(at: file)   // the app's own cache file
+        ScanState.shared.stamps[key, default: 0] += 1
+    }
+
+    private func diskHas(_ key: String) -> Bool {
+        FileManager.default.fileExists(atPath: BMZ.thumbnailDirectory.appendingPathComponent(key + ".png").path)
+    }
+
+    /// Fill free capture slots from the queue.
+    private func pump() {
+        while !queue.isEmpty, active.count < maxConcurrent {
+            let next = queue.removeFirst()
+            start(key: next.key, url: next.url)
+        }
+    }
+
     // MARK: - Scheduling
 
     /// Folder lost focus: stop rendering it (J's ask, verbatim). Drops the
-    /// whole waiting queue and aborts the in-flight webviews so the next
-    /// folder starts with all three capture slots free. Cancelled keys are
-    /// NOT marked failed — scroll back into that folder and they retry.
+    /// tile-driven waiting queue and aborts those in-flight webviews so the
+    /// next folder starts with free capture slots. Cancelled keys are NOT
+    /// marked failed — scroll back into that folder and they retry.
+    /// A running Scan is not a folder's business: its items stay.
     func flushPending() {
         for item in queue {
             for cont in waiters.removeValue(forKey: item.key) ?? [] {
                 cont.resume(returning: nil)
             }
         }
-        queue.removeAll()
+        queue.removeAll { !scanKeys.contains($0.key) }
 
-        for (key, job) in active {
+        for (key, job) in active where !scanKeys.contains(key) {
             job.cancel()
+            active[key] = nil
             for cont in waiters.removeValue(forKey: key) ?? [] {
                 cont.resume(returning: nil)
             }
         }
-        active.removeAll()
+        for key in active.keys {   // scan jobs that a tile was also waiting on
+            for cont in waiters.removeValue(forKey: key) ?? [] { cont.resume(returning: nil) }
+        }
+        pump()
     }
 
     private func enqueue(key: String, url: URL) {
@@ -116,18 +212,18 @@ final class ThumbnailProvider {
     }
 
     private func start(key: String, url: URL) {
-        let job = CaptureJob(url: url) { [weak self] image in
-            self?.finish(key: key, image: image)
+        let job = CaptureJob(url: url) { [weak self] image, verdict in
+            self?.finish(key: key, image: image, verdict: verdict)
         }
         active[key] = job
     }
 
-    private func finish(key: String, image: NSImage?) {
+    private func finish(key: String, image: NSImage?, verdict: CaptureVerdict) {
         active[key] = nil
 
         if let image {
             memory.setObject(image, forKey: key as NSString, cost: Self.cost(image))
-            writeDisk(image, key: key)
+            if verdict == .page { writeDisk(image, key: key) } else { provisional.insert(key) }
         } else {
             failed.insert(key)
         }
@@ -136,10 +232,13 @@ final class ThumbnailProvider {
             cont.resume(returning: image)
         }
 
-        if !queue.isEmpty, active.count < maxConcurrent {
-            let next = queue.removeFirst()
-            start(key: next.key, url: next.url)
+        if scanKeys.remove(key) != nil {
+            let st = ScanState.shared
+            st.done += 1
+            if scanKeys.isEmpty { st.running = false }
         }
+
+        pump()
     }
 
     // MARK: - Disk cache
@@ -308,11 +407,25 @@ enum ThumbnailCacheMigration {
 private final class CaptureJob: NSObject, WKNavigationDelegate {
 
     private let webView: WKWebView
-    private let completion: (NSImage?) -> Void
+    private let completion: (NSImage?, CaptureVerdict) -> Void
     private var finished = false
+    private var retriedGate = false
     private var timeoutWork: DispatchWorkItem?
 
-    init(url: URL, completion: @escaping (NSImage?) -> Void) {
+    /// Title/body fragments that mean "this is the doorman, not the page".
+    /// Age gates are deliberately NOT here: that screen is the site's real
+    /// face to anyone who hasn't clicked through, and no retry changes it.
+    private static let gateMarkers: [String] = [
+        "just a moment", "checking your browser", "checking if the site connection is secure",
+        "verify you are human", "verify that you are human", "verifying you are human",
+        "please verify you are a human", "are you a robot", "i'm not a robot",
+        "enable javascript and cookies to continue", "attention required! | cloudflare",
+        "ddos protection by", "security check", "performing security verification",
+        "please wait while we verify", "access denied", "request blocked", "bot detection",
+        "press & hold", "press and hold",
+    ]
+
+    init(url: URL, completion: @escaping (NSImage?, CaptureVerdict) -> Void) {
         let config = WKWebViewConfiguration()
         config.suppressesIncrementalRendering = true
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: config)
@@ -325,10 +438,11 @@ private final class CaptureJob: NSObject, WKNavigationDelegate {
         // one that never really started yields the placeholder for the session.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if self.webView.estimatedProgress > 0.4 { self.snapshot() } else { self.finish(nil) }
+            if self.webView.estimatedProgress > 0.4 { self.classifyThenSnapshot(allowRetry: false) }
+            else { self.finish(nil, .page) }
         }
         timeoutWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: work)
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
@@ -350,19 +464,40 @@ private final class CaptureJob: NSObject, WKNavigationDelegate {
         // didFinish fires before JS layout settles; snapshotting immediately
         // yields blank white cards on script-heavy pages. One breath fixes most.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            self?.snapshot()
+            self?.classifyThenSnapshot(allowRetry: true)
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(nil)
+        finish(nil, .page)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        finish(nil)
+        finish(nil, .page)
     }
 
-    private func snapshot() {
+    /// Read the title and the first screen of text. A bot check gets one
+    /// more chance (Cloudflare's own JS usually clears it in 3–6 s); if it is
+    /// still the doorman after that, snapshot it as provisional.
+    private func classifyThenSnapshot(allowRetry: Bool) {
+        guard !finished else { return }
+        let js = "document.title + '\n' + ((document.body && document.body.innerText) || '').slice(0, 2000)"
+        webView.evaluateJavaScript(js) { [weak self] value, _ in
+            guard let self, !self.finished else { return }
+            let text = ((value as? String) ?? "").lowercased()
+            let isGate = Self.gateMarkers.contains { text.contains($0) }
+            if isGate, allowRetry, !self.retriedGate {
+                self.retriedGate = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    self?.classifyThenSnapshot(allowRetry: false)
+                }
+                return
+            }
+            self.snapshot(verdict: isGate ? .botCheck : .page)
+        }
+    }
+
+    private func snapshot(verdict: CaptureVerdict = .page) {
         guard !finished else { return }
         let config = WKSnapshotConfiguration()
         // WebKit does the downscale for us — full 1024pt render delivered
@@ -370,17 +505,17 @@ private final class CaptureJob: NSObject, WKNavigationDelegate {
         // dwell zoom blows tiles up ~3x and J reads them, not squints.
         config.snapshotWidth = NSNumber(value: 800)
         webView.takeSnapshot(with: config) { [weak self] image, _ in
-            self?.finish(image)
+            self?.finish(image, verdict)
         }
     }
 
-    private func finish(_ image: NSImage?) {
+    private func finish(_ image: NSImage?, _ verdict: CaptureVerdict) {
         guard !finished else { return }
         finished = true
         timeoutWork?.cancel()
         webView.stopLoading()
         webView.navigationDelegate = nil
-        completion(image)
+        completion(image, verdict)
     }
 }
 
@@ -392,6 +527,7 @@ private final class CaptureJob: NSObject, WKNavigationDelegate {
 struct TileThumbnail: View {
     let row: BookmarkRow
     @State private var image: NSImage?
+    @ObservedObject private var scan = ScanState.shared
 
     var body: some View {
         GeometryReader { geo in
@@ -407,7 +543,7 @@ struct TileThumbnail: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
-        .task(id: row.url) {
+        .task(id: row.url + "|" + String(scan.stamps[ThumbnailProvider.cacheKey(row.normURL)] ?? 0)) {
             image = ThumbnailProvider.shared.placeholder(for: row)
             // Tile scrolled away mid-capture? The task is cancelled but the
             // capture completes and caches anyway — next appearance is a hit.
