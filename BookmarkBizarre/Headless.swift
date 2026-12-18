@@ -74,8 +74,17 @@ enum Headless {
         } else {
             kind = .safari   // bplist00 and <?xml both land here; the parser validates
         }
-        let profile = BrowserProfile(kind: kind,
-                                     profileName: source.deletingPathExtension().lastPathComponent,
+        // --kind brave --profile "Profile 2" name the library the way the
+        // Open sheet would; without them the sniffed kind and the file's
+        // folder name stand in.
+        let args = CommandLine.arguments
+        var finalKind = kind
+        if let k = args.firstIndex(of: "--kind"), args.count > k + 1, let named = BrowserKind(rawValue: args[k + 1]) {
+            finalKind = named
+        }
+        var profileName = source.deletingLastPathComponent().lastPathComponent
+        if let pn = args.firstIndex(of: "--profile"), args.count > pn + 1 { profileName = args[pn + 1] }
+        let profile = BrowserProfile(kind: finalKind, profileName: profileName,
                                      bookmarkFileURL: source, readable: true)
         return try BrowserImporter.importProfile(profile, into: directory)
     }
