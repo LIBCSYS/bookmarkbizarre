@@ -343,37 +343,39 @@ struct LibraryDetailView: View {
         .searchable(text: $search, placement: .toolbar, prompt: "Search whole file")
         .toolbar {
             ToolbarItem(placement: .principal) {
-                HStack(spacing: 14) {
-                    Picker("View", selection: $mode) {
-                        ForEach(DetailMode.allCases) { m in
-                            Text(m.rawValue).tag(m)
+                Picker("View", selection: $mode) {
+                    ForEach(DetailMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            // Scan = capture every page in the current folder (or the whole
+            // library) ahead of scrolling; Stop Scan drains it. Explicit
+            // HStack labels: a toolbar Button with a Label collapses to its
+            // icon on macOS, and J asked for the words (2026-12-18).
+            ToolbarItem(placement: .primaryAction) {
+                if scan.running {
+                    Button {
+                        ThumbnailProvider.shared.stopScan()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.fill")
+                            Text("Stop Scan")
                         }
                     }
-                    .pickerStyle(.segmented)
-
-                    // Scan = capture every page in the current folder (or the
-                    // whole library) ahead of scrolling; Stop Scan drains it.
-                    if scan.running {
-                        Button {
-                            ThumbnailProvider.shared.stopScan()
-                        } label: {
-                            Label("Stop Scan", systemImage: "stop.fill")
+                    .help("Stop capturing pages (\(scan.done) of \(scan.total) done)")
+                } else {
+                    Button {
+                        startScan()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "camera.viewfinder")
+                            Text("Scan")
                         }
-                        .labelStyle(.titleAndIcon)
-                        .help("Stop capturing pages")
-                        Text("\(scan.done)/\(scan.total) · \(scan.label)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button {
-                            startScan()
-                        } label: {
-                            Label("Scan", systemImage: "camera.viewfinder")
-                        }
-                        .labelStyle(.titleAndIcon)
-                        .disabled(store == nil)
-                        .help("Capture a picture of every page in this folder, or the whole library")
                     }
+                    .disabled(store == nil)
+                    .help("Capture a picture of every page in this folder, or the whole library")
                 }
             }
         }
