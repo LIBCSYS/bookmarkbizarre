@@ -95,4 +95,56 @@ final class LibraryStoreTests: XCTestCase {
         let nested = try XCTUnwrap(try store.folders().first { $0.name == "Nested" })
         XCTAssertEqual(try store.bookmarkTotal(search: "", scope: .folder(nested.id)), 1)
     }
+
+    // MARK: - Wave 3: move / delete / restore / export
+
+    func testMoveReparentsAndKeepsPosition() throws {
+        let nested = try XCTUnwrap(store.folders().first { $0.name == "Nested" })
+        let a = try XCTUnwrap(store.bookmarks(search: "", scope: .all, limit: 100, offset: 0).first { $0.title == "A" })
+        try store.move(bookmarkID: a.id, toFolder: nested.id)
+        let inNested = try store.bookmarks(search: "", scope: .folder(nested.id), limit: 100, offset: 0)
+        XCTAssertEqual(inNested.map(\.title), ["A", "C"], "A keeps its file position, so it sorts before C")
+        try store.move(bookmarkID: a.id, toFolder: nil)
+        XCTAssertEqual(try store.bookmarks(search: "", scope: .top, limit: 100, offset: 0).map(\.title).sorted(), ["A", "A again"])
+    }
+
+    func testDeleteIsUndoableAndRecomputesDupGroup() throws {
+        let before = try store.bookmarks(search: "", scope: .all, limit: 100, offset: 0)
+        let a = try XCTUnwrap(before.first { $0.title == "A" })
+        let again = try XCTUnwrap(before.first { $0.title == "A again" })
+        XCTAssertNotNil(a.dupGroup); XCTAssertEqual(a.dupGroup, again.dupGroup)
+        try store.addToCollection(bookmarkID: a.id, name: "keep")
+
+        let snap = try store.delete(bookmarkID: a.id)
+        XCTAssertEqual(snap.collections, ["keep"])
+        XCTAssertEqual(try store.bookmarkTotal(search: "", scope: .all), before.count - 1)
+        let lone = try XCTUnwrap(store.bookmarks(search: "again", scope: .all, limit: 10, offset: 0).first)
+        XCTAssertNil(lone.dupGroup, "the survivor of a 2-member group is no longer a duplicate")
+        XCTAssertFalse(try store.collectionMembers(name: "keep").contains(a.id))
+
+        try store.restore(snap)
+        let after = try store.bookmarks(search: "", scope: .all, limit: 100, offset: 0)
+        XCTAssertEqual(after.count, before.count)
+        let back = try XCTUnwrap(after.first { $0.id == a.id })
+        XCTAssertEqual(back.title, "A"); XCTAssertEqual(back.folderID, a.folderID)
+        XCTAssertNotNil(back.dupGroup, "dup group comes back with the row")
+        XCTAssertTrue(try store.collectionMembers(name: "keep").contains(a.id))
+    }
+
+    func testExportLibraryRoundTripsAndDropsMarkedRows() throws {
+        let b = try XCTUnwrap(store.bookmarks(search: "", scope: .all, limit: 100, offset: 0).first { $0.title == "B" })
+        try store.setRemoval(bookmarkID: b.id, true)
+        let out = dir.appendingPathComponent("curated.html")
+        let n = try store.exportLibrary(to: out)
+        XCTAssertEqual(n, 3, "4 bookmarks minus the one marked for removal")
+        let text = try String(contentsOf: out, encoding: .utf8)
+        XCTAssertTrue(text.contains("PERSONAL_TOOLBAR_FOLDER=\"true\""))
+        XCTAssertFalse(text.contains("example.com/b"))
+        // Re-import the export: same tree, same survivors.
+        let again = try Importer.importFile(at: out, into: dir)
+        let re = try openLibrary(at: again.fileURL)
+        XCTAssertEqual(try re.bookmarkTotal(search: "", scope: .all), 3)
+        XCTAssertEqual(try re.folders().map(\.name), ["Bookmarks Bar", "Nested"])
+        XCTAssertEqual(try re.bookmarks(search: "", scope: .top, limit: 10, offset: 0).map(\.title), ["A again"])
+    }
 }

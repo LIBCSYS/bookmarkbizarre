@@ -45,7 +45,7 @@ struct BookmarkRow: Identifiable, Hashable {
     let url: String
     let scheme: String?
     let host: String?
-    let folderID: Int?        // nil = document root
+    var folderID: Int?        // nil = document root (var: Move to Folder re-parents in place)
     let position: Int         // original order in the file
     let addDate: Int?         // unix seconds as exported
     let dupGroup: Int?        // shared id when norm_url collides, else nil
@@ -136,6 +136,49 @@ protocol LibraryStore: AnyObject {
     /// Re-creates a collection from a deleteCollection result, in one
     /// transaction. Ids that no longer exist are skipped, not fatal.
     func restoreCollection(name: String, members: Set<Int>) throws
+
+    // Wave 3 (J, 2026-12-18: "each bookmark should be its own object and be
+    // malleable") — move, delete-with-undo, and whole-library export.
+
+    /// Re-parent one bookmark. nil = the library's top level. Position is
+    /// kept, so it sorts among its new siblings by original file order.
+    func move(bookmarkID: Int, toFolder: Int?) throws
+    /// Hard delete of one bookmark row (and its collection memberships).
+    /// Returns everything needed to put it back — the Undo payload.
+    /// The dup group it belonged to is recomputed so the badge stays honest.
+    @discardableResult
+    func delete(bookmarkID: Int) throws -> BookmarkSnapshot
+    /// Undo of delete: re-inserts the row under its original id, restores
+    /// its collection memberships, recomputes its dup group.
+    func restore(_ snapshot: BookmarkSnapshot) throws
+    /// The whole library — folder tree and every bookmark NOT marked for
+    /// removal — as a NETSCAPE-Bookmark-file-1 .html any browser re-imports.
+    /// This is how a curated library gets back into Chrome. Returns links written.
+    @discardableResult
+    func exportLibrary(to destination: URL) throws -> Int
+}
+
+/// Everything about one bookmark row, verbatim, so a delete can be undone
+/// exactly. Built by LibraryStore.delete, consumed by LibraryStore.restore.
+struct BookmarkSnapshot {
+    let id: Int
+    let folderID: Int?
+    let position: Int
+    let title: String
+    let url: String
+    let scheme: String?
+    let host: String?
+    let path: String?
+    let query: String?
+    let fragment: String?
+    let normURL: String
+    let addDate: Int?
+    let lastModified: Int?
+    let iconURI: String?
+    let tags: String?
+    let markedForRemoval: Bool
+    let requiresVPN: Bool
+    let collections: [String]
 }
 
 // MARK: - Data-layer entry points (implemented in SQLiteStore.swift / Headless.swift)

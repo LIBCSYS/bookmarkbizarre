@@ -3,55 +3,78 @@ import AppKit
 
 // ============================================================================
 // GridView — J's "sheet of web pages": a borderless wall of page tiles.
-// Hover enlarges a tile to readable size, click opens the default browser,
-// and a slim strip on each tile's right edge carries the per-link actions.
+// Rest the pointer on a tile and it grows to reading size; right-click any
+// tile (or hit the ⋯ on the zoomed copy) for everything a bookmark can do:
+// open, copy, rename, move, collect, flag, delete. Click opens the browser.
+//
+// Hover model (wave 3, after J's "it blinked like it was trying to give me
+// seizures"): the old code reacted to enter/exit EVENTS from two stacked
+// views and a dismiss timer, which fed back on itself — removing the zoom
+// re-exposed the cell under the pointer, which re-entered, which re-zoomed.
+// Now there is ONE source of truth: the pointer's position, hit-tested
+// against the tiles' reported frames. The zoom is a pure render of "the
+// tile under the pointer, or the tile whose grown rect still contains it".
+// No events to race, no timer to misfire, nothing to loop.
 // ============================================================================
+
+/// Each tile reports its frame (in the grid's coordinate space) up to the
+/// grid through this preference, keyed by bookmark id.
+private struct TileFrameKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Reference box so a scroll tick (400 frames changing) does NOT re-render
+/// the grid — only an actual hover change writes @State.
+private final class FrameBox { var frames: [Int: CGRect] = [:] }
 
 struct GridView: View {
     let store: any LibraryStore
     let search: String
     /// Where J is standing in the folder tree. nil = the file's top level.
-    /// A Binding so the toolbar picker and the in-grid drill-down move the
-    /// same needle.
     @Binding var folderID: Int?
     let folderRows: [FolderRow]
     @EnvironmentObject private var manager: LibraryManager
 
     @State private var rows: [BookmarkRow] = []
     @State private var total = 0
-    @State private var loading = false
-    /// The tile being enlarged, plus where its cell sits in the viewport.
-    /// The zoom renders in an OVERLAY above the whole grid — zIndex between
-    /// LazyVGrid cells is decorative at best, and neighbors kept drawing on
-    /// top of the in-cell scale (J saw exactly that).
-    @State private var hoveredRow: BookmarkRow?
+    /// False until the first load lands — the empty-folder message must not
+    /// flash during the 250 ms debounce on every library open.
+    @State private var loaded = false
+
+    // Hover state — see the header comment.
+    @State private var box = FrameBox()
+    @State private var lastPointer: CGPoint?
+    @State private var hoveredID: Int?
     @State private var hoveredFrame: CGRect = .zero
+    @State private var zoomTarget: CGFloat = 1
+    @State private var zoomAnchor: UnitPoint = .center
+    @State private var viewportSize: CGSize = .zero
+    /// Esc flattens the current tile; it stays flat until the pointer leaves it.
+    @State private var suppressedID: Int?
+    @State private var endGrace: Task<Void, Never>?
+    @State private var keyMonitor: Any?
+
+    // Sheets — a hover popover died the moment the pointer moved into it (J
+    // could never use Rename). Sheets are window-modal and don't care.
+    @State private var renameTarget: BookmarkRow?
+    @State private var collectTarget: BookmarkRow?
+
     /// J's zoom dial: small = the whole section on one sheet, large = 3-5
-    /// across. Persisted — the size he settles on is a preference, not
-    /// per-session mood.
+    /// across. Persisted — the size he settles on is a preference.
     @AppStorage("gridTileSize") private var tileSize = 200.0
 
     private let pageSize = 400
 
     /// Hover growth shrinks as tiles grow — 1.6× of an already-large tile
-    /// would punch past the window edge; a small tile needs the full jump
-    /// to reach "a good visible area".
-    private var hoverScale: CGFloat {
-        min(1.6, max(1.2, 340 / tileSize))
-    }
-
+    /// would punch past the window edge.
+    private var hoverScale: CGFloat { min(1.6, max(1.2, 340 / tileSize)) }
     /// Dwell target: keep hovering and the tile keeps growing to reading
-    /// size (J: "the longer we hover, the bigger it gets"). Aims for ~680pt
-    /// of on-screen width whatever the slider says, capped so a tiny-tile
-    /// sheet doesn't quadruple into absurdity.
-    private var dwellScale: CGFloat {
-        min(4.0, max(hoverScale + 0.4, 680 / tileSize))
-    }
+    /// size (~680pt wide whatever the slider says), capped at 4×.
+    private var dwellScale: CGFloat { min(4.0, max(hoverScale + 0.4, 680 / tileSize)) }
 
-    // Explorer semantics: the tree on the left navigates, the portal only
-    // ever shows pages. A folder selection covers its whole subtree; the
-    // root covers the whole file — lazily paged, so "all the thumbnails"
-    // materialize as J scrolls rather than in one 6,600-tile stampede.
     private var searching: Bool { !search.isEmpty }
     private var scope: FolderScope {
         if searching { return .all }
@@ -62,7 +85,6 @@ struct GridView: View {
     private var folderByID: [Int: FolderRow] {
         Dictionary(uniqueKeysWithValues: folderRows.map { ($0.id, $0) })
     }
-    /// Root → current chain for the breadcrumb, walked via parentID.
     private var breadcrumb: [FolderRow] {
         var chain: [FolderRow] = []
         var cursor = folderID
@@ -72,97 +94,178 @@ struct GridView: View {
         }
         return chain.reversed()
     }
+    private var hoveredRow: BookmarkRow? {
+        guard let hoveredID else { return nil }
+        return rows.first { $0.id == hoveredID }
+    }
 
     var body: some View {
-        // The viewport wrapper feeds every tile its own position-vs-edges
-        // math: a zooming tile must grow INWARD at the borders or it slides
-        // under the edge and gets clipped (J hit exactly that).
+        let byParent = Dictionary(grouping: folderRows, by: { $0.parentID })
         GeometryReader { vp in
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                header
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    header
 
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: tileSize, maximum: tileSize * 1.3),
-                                       spacing: 6)],
-                    spacing: 6
-                ) {
-                    ForEach(rows) { row in
-                        BookmarkTile(
-                            row: row,
-                            store: store,
-                            showStrip: false,
-                            onHover: { inside, frame in
-                                // Enter arms the overlay. Exit is deliberately
-                                // ignored here: the overlay covers this cell,
-                                // steals the pointer, and owns its own dismissal.
-                                if inside {
-                                    hoveredRow = row
-                                    hoveredFrame = frame
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: tileSize, maximum: tileSize * 1.3), spacing: 6)],
+                        spacing: 6
+                    ) {
+                        ForEach(rows) { row in
+                            BookmarkTile(row: row, store: store, showStrip: false,
+                                         actions: actions(for: row, byParent: byParent))
+                                // The overlay copy is the visible one while hovered.
+                                .opacity(hoveredID == row.id ? 0 : 1)
+                                .onAppear {
+                                    // Infinite scroll: the last materialized tile asks for the next page.
+                                    if row.id == rows.last?.id { loadMore() }
                                 }
-                            },
-                            onChanged: { apply($0) },
-                            onNotice: { manager.notice($0) },
-                            onError: { manager.fail($0) },
-                            onUndoable: { manager.undoable($0, undo: $1) }
-                        )
-                        // The overlay copy is the visible one while hovered —
-                        // hiding the original prevents double-vision under it.
-                        .opacity(hoveredRow?.id == row.id ? 0 : 1)
-                        .onAppear {
-                            // Infinite scroll: the last materialized tile asks for
-                            // the next page. LazyVGrid only builds visible cells,
-                            // so this fires exactly at the frontier.
-                            if row.id == rows.last?.id { loadMore() }
                         }
                     }
-                }
 
-                if !searching && rows.isEmpty {
-                    Text("Nothing under this folder")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(40)
+                    if loaded && !searching && rows.isEmpty {
+                        Text("Nothing under this folder")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(40)
+                    }
+                }
+                .padding(12)
+            }
+            .coordinateSpace(name: "bmzViewport")
+            // The one hover source. .local here == the "bmzViewport" space the
+            // tiles measure themselves in (same view, no layout in between).
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let p): pointerMoved(to: p)
+                case .ended:         pointerEnded()
                 }
             }
-            .padding(12)
-        }
-        .coordinateSpace(name: "bmzViewport")
-        // The zoom layer: drawn after (= above) the entire ScrollView, so no
-        // grid cell can ever stack in front of the enlarged page.
-        .overlay(alignment: .topLeading) {
-            if let hr = hoveredRow {
-                HoverZoom(
-                    row: hr,
-                    store: store,
-                    baseFrame: hoveredFrame,
-                    hoverScale: hoverScale,
-                    dwellScale: dwellScale,
-                    viewport: vp.size,
-                    onChanged: { updated in
-                        apply(updated)
-                        hoveredRow = updated
-                    },
-                    onNotice: { manager.notice($0) },
-                    onError: { manager.fail($0) },
-                    onUndoable: { manager.undoable($0, undo: $1) },
-                    onDismiss: { hoveredRow = nil }
-                )
-                // Fresh instance per tile: zoom state must not carry over
-                // when the pointer slides from one tile to the next.
-                .id(hr.id)
+            .onPreferenceChange(TileFrameKey.self) { frames in
+                box.frames = frames
+                // Scrolling moves tiles under a still pointer: re-evaluate.
+                if let p = lastPointer { pointerMoved(to: p) }
             }
+            // The zoom layer: drawn above the entire ScrollView, so no grid
+            // cell can ever stack in front of the enlarged page.
+            .overlay(alignment: .topLeading) {
+                if let hr = hoveredRow {
+                    HoverZoom(row: hr, store: store,
+                              actions: actions(for: hr, byParent: byParent),
+                              baseFrame: hoveredFrame,
+                              hoverScale: hoverScale, dwellScale: dwellScale,
+                              anchor: zoomAnchor, zoom: $zoomTarget)
+                        // If a child view ever swallows hover, it reports the
+                        // pointer too — same space, same handler, same truth.
+                        .onContinuousHover(coordinateSpace: .named("bmzViewport")) { phase in
+                            if case .active(let p) = phase { pointerMoved(to: p) }
+                        }
+                        .id(hr.id)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: hoveredID)
+            .safeAreaInset(edge: .bottom) { bottomBar }
+            .onChange(of: vp.size, initial: true) { _, s in viewportSize = s }
         }
-        .safeAreaInset(edge: .bottom) { bottomBar }
         .task(id: "\(search)|\(folderID.map(String.init) ?? "top")") {
             // Debounce: typing "github" is 6 keystrokes, not 6 SQL sweeps.
-            // Folder switches ride the same 250ms — imperceptible on a click.
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             reload()
         }
+        .onAppear { installKeyMonitor() }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+        }
+        .sheet(item: $renameTarget) { row in
+            RenameSheet(row: row, store: store) { apply($0) }
+        }
+        .sheet(item: $collectTarget) { row in
+            CollectionsPanel(row: row, store: store,
+                             onNotice: { manager.notice($0) },
+                             onError: { manager.fail($0) },
+                             onUndoable: { manager.undoable($0, undo: $1) })
         }
     }
+
+    // MARK: - Hover engine
+
+    /// Pointer at `p` (grid coordinates). Keep the current zoom while the
+    /// pointer is anywhere inside its GROWN rect; otherwise whichever tile
+    /// is under the pointer wins; otherwise nothing.
+    private func pointerMoved(to p: CGPoint) {
+        endGrace?.cancel(); endGrace = nil
+        lastPointer = p
+        if let id = hoveredID, let f = box.frames[id] {
+            let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
+            if grown.contains(p) {
+                if hoveredFrame != f { hoveredFrame = f }   // scrolled under a still pointer
+                return
+            }
+        }
+        let hit = box.frames.first { $0.value.contains(p) }?.key
+        if let s = suppressedID {
+            if hit == s { if hoveredID != nil { setHovered(nil) }; return }
+            suppressedID = nil
+        }
+        if hit != hoveredID { setHovered(hit) }
+    }
+
+    /// `.ended` arrives both when the pointer truly leaves the grid AND as a
+    /// hand-off when a sheet, menu or child view takes over tracking. Only a
+    /// real exit — last point near the viewport edge, or outside the grown
+    /// tile — clears the zoom, and only after a short grace so a hand-off
+    /// can never flicker.
+    private func pointerEnded() {
+        guard let p = lastPointer, let id = hoveredID, let f = box.frames[id] else {
+            scheduleClear(); return
+        }
+        let nearEdge = p.x < 8 || p.y < 8
+            || p.x > viewportSize.width - 8 || p.y > viewportSize.height - 8
+        let grown = Self.scaledRect(f, zoom: zoomTarget, anchor: zoomAnchor)
+        if nearEdge || !grown.contains(p) { scheduleClear() }
+    }
+
+    private func scheduleClear() {
+        endGrace?.cancel()
+        endGrace = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            lastPointer = nil
+            setHovered(nil)
+        }
+    }
+
+    private func setHovered(_ id: Int?) {
+        zoomTarget = 1
+        hoveredID = id
+        if let id, let f = box.frames[id] {
+            hoveredFrame = f
+            zoomAnchor = HoverZoom.edgeAwareAnchor(frame: f, viewport: viewportSize, zoom: dwellScale)
+        }
+    }
+
+    /// `frame` scaled by `zoom` about `anchor` — where the grown tile sits.
+    static func scaledRect(_ f: CGRect, zoom z: CGFloat, anchor a: UnitPoint) -> CGRect {
+        let ax = f.minX + f.width * a.x, ay = f.minY + f.height * a.y
+        return CGRect(x: ax - f.width * z * a.x, y: ay - f.height * z * a.y,
+                      width: f.width * z, height: f.height * z)
+    }
+
+    /// Esc flattens the zoom. A local monitor, not .onKeyPress: the grid
+    /// never holds keyboard focus and shouldn't have to.
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53, hoveredID != nil else { return event }   // 53 = Esc
+            suppressedID = hoveredID
+            setHovered(nil)
+            return nil
+        }
+    }
+
+    // MARK: - Chrome
 
     /// Breadcrumb while browsing; a plain banner while searching, because
     /// search results come from everywhere and a folder trail would lie.
@@ -174,19 +277,16 @@ struct GridView: View {
                 .foregroundStyle(.secondary)
         } else {
             HStack(spacing: 4) {
-                crumb(name: "Library", symbol: "house.fill") { folderID = nil }
+                crumb(name: "Library", symbol: "house.fill", isCurrent: folderID == nil) { folderID = nil }
                 ForEach(breadcrumb) { f in
                     Image(systemName: "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(.tertiary)
-                    crumb(name: f.name.isEmpty ? "(untitled)" : f.name,
-                          symbol: nil,
+                    crumb(name: f.name.isEmpty ? "(untitled)" : f.name, symbol: nil,
                           isCurrent: f.id == folderID) { folderID = f.id }
                 }
                 if folderID != nil {
                     Spacer(minLength: 12)
-                    // Explicit "this is a filter" readout + one-click clear:
-                    // the breadcrumb alone doesn't say that subfolders count.
                     Button {
                         folderID = nil
                     } label: {
@@ -207,7 +307,7 @@ struct GridView: View {
         }
     }
 
-    private func crumb(name: String, symbol: String?, isCurrent: Bool = false,
+    private func crumb(name: String, symbol: String?, isCurrent: Bool,
                        action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 3) {
@@ -221,13 +321,18 @@ struct GridView: View {
         .disabled(isCurrent)
     }
 
-    /// Count readout + the size dial, one thin bar under the sheet.
+    /// Count readout, the discoverability hint, and the size dial.
     private var bottomBar: some View {
         HStack(spacing: 10) {
-            if loading { ProgressView().controlSize(.small) }
             Text(countLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if total > 0 {
+                Text("·  right-click a page to copy, move, rename or delete it  ·  Esc flattens the zoom")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
             Spacer()
             Image(systemName: "square.grid.4x3.fill")
                 .font(.system(size: 9))
@@ -249,29 +354,31 @@ struct GridView: View {
         if searching {
             return total == 0 ? "No bookmarks match" : "\(total) matches across the file"
         }
+        guard loaded else { return "" }
         guard total > 0 else { return "Nothing under this folder" }
         return rows.count < total ? "showing \(rows.count) of \(total) pages" : "\(total) pages"
     }
 
     // MARK: - Data
 
-    private func reload() {
-        // The folder that just lost focus stops rendering NOW — otherwise its
-        // leftover captures hold the three slots and the new folder's tiles
-        // queue behind ghosts.
-        ThumbnailProvider.shared.flushPending()
+    /// `flushThumbnails`: true when the folder changed (its leftover captures
+    /// must give the slots back); false after an edit, where the same tiles
+    /// are about to be shown again.
+    private func reload(flushThumbnails: Bool = true) {
+        if flushThumbnails { ThumbnailProvider.shared.flushPending() }
         do {
             total = try store.bookmarkTotal(search: search, scope: scope)
             rows = try store.bookmarks(search: search, scope: scope, limit: pageSize, offset: 0)
+            loaded = true
         } catch {
             manager.fail("Load failed: \(error.localizedDescription)")
         }
+        // A zoom of a tile that just left the page would be a ghost.
+        if let hoveredID, !rows.contains(where: { $0.id == hoveredID }) { setHovered(nil) }
     }
 
     private func loadMore() {
-        guard rows.count < total, !loading else { return }
-        loading = true
-        defer { loading = false }
+        guard rows.count < total else { return }
         do {
             let next = try store.bookmarks(search: search, scope: scope, limit: pageSize, offset: rows.count)
             rows.append(contentsOf: next)
@@ -280,100 +387,259 @@ struct GridView: View {
         }
     }
 
-    /// A tile edited itself (rename/flag) — patch the row in place instead of
-    /// re-querying 6,000 rows for a one-field change.
+    /// A tile edited itself (rename/flag) — patch the row in place.
     private func apply(_ updated: BookmarkRow) {
-        if let i = rows.firstIndex(where: { $0.id == updated.id }) {
-            rows[i] = updated
+        if let i = rows.firstIndex(where: { $0.id == updated.id }) { rows[i] = updated }
+    }
+
+    private func actions(for row: BookmarkRow, byParent: [Int?: [FolderRow]]) -> BookmarkActions {
+        BookmarkActions(
+            row: row, store: store, byParent: byParent,
+            onChanged: { apply($0) },
+            onMoved: { reload(flushThumbnails: false) },
+            onDeleted: { gone in
+                if hoveredID == gone.id { setHovered(nil) }
+                rows.removeAll { $0.id == gone.id }
+                total = max(0, total - 1)
+            },
+            onRestored: { reload(flushThumbnails: false) },
+            onNotice: { manager.notice($0) },
+            onError: { manager.fail($0) },
+            onUndoable: { manager.undoable($0, undo: $1) },
+            onRename: { renameTarget = $0 },
+            onCollections: { collectTarget = $0 })
+    }
+}
+
+// MARK: - Everything one bookmark can do
+
+/// One definition of the per-bookmark actions, used by the context menu on
+/// the grid cell, the context menu on the zoomed copy, and the ⋯ button in
+/// its strip. Each action is a closure over row + store, so it still works
+/// if the view that opened the menu has gone away by the time it fires.
+struct BookmarkActions {
+    let row: BookmarkRow
+    let store: any LibraryStore
+    let byParent: [Int?: [FolderRow]]
+    let onChanged: (BookmarkRow) -> Void
+    let onMoved: () -> Void
+    let onDeleted: (BookmarkRow) -> Void
+    let onRestored: () -> Void
+    let onNotice: (String) -> Void
+    let onError: (String) -> Void
+    let onUndoable: (String, @escaping () -> Void) -> Void
+    let onRename: (BookmarkRow) -> Void
+    let onCollections: (BookmarkRow) -> Void
+
+    @ViewBuilder var menu: some View {
+        Button("Open in Browser", systemImage: "safari") { open() }
+        Divider()
+        Button("Copy URL", systemImage: "link") { copy(row.url) }
+        Button("Copy Title", systemImage: "textformat") { copy(displayTitle) }
+        Button("Copy as Markdown Link", systemImage: "text.quote") { copy("[\(displayTitle)](\(row.url))") }
+        Divider()
+        Button("Rename…", systemImage: "pencil") { onRename(row) }
+        Menu("Move to Folder", systemImage: "folder") {
+            Button("Library top level") { move(to: nil) }
+                .disabled(row.folderID == nil)
+            Divider()
+            folderItems(parent: nil)
+        }
+        collectionsMenu
+        Divider()
+        Button(row.requiresVPN ? "Clear VPN Flag" : "Flag as VPN-required",
+               systemImage: row.requiresVPN ? "lock.open" : "lock.shield") { toggleVPN() }
+        Button(row.markedForRemoval ? "Unmark for Removal" : "Mark for Removal",
+               systemImage: row.markedForRemoval ? "arrow.uturn.backward" : "xmark.bin") { toggleRemoval() }
+        Divider()
+        Button("Delete", systemImage: "trash", role: .destructive) { delete() }
+    }
+
+    private var displayTitle: String { row.title.isEmpty ? (row.host ?? row.url) : row.title }
+
+    /// The folder tree as nested menus. AnyView because the recursion can't
+    /// be expressed with an opaque return type.
+    private func folderItems(parent: Int?) -> AnyView {
+        let kids = byParent[parent] ?? []
+        return AnyView(ForEach(kids) { f in
+            let name = f.name.isEmpty ? "(untitled)" : f.name
+            if (byParent[f.id] ?? []).isEmpty {
+                Button(name) { move(to: f.id) }.disabled(row.folderID == f.id)
+            } else {
+                Menu(name) {
+                    Button("Move into “\(name)”") { move(to: f.id) }.disabled(row.folderID == f.id)
+                    Divider()
+                    folderItems(parent: f.id)
+                }
+            }
+        })
+    }
+
+    @ViewBuilder private var collectionsMenu: some View {
+        let names = (try? store.collections()) ?? []
+        Menu("Collections", systemImage: "square.stack") {
+            if names.isEmpty {
+                Text("No collections yet")
+            }
+            ForEach(names, id: \.self) { name in
+                let member = (try? store.collectionMembers(name: name).contains(row.id)) ?? false
+                Button {
+                    toggleCollection(name, member: member)
+                } label: {
+                    if member { Label(name, systemImage: "checkmark") } else { Text(name) }
+                }
+            }
+            Divider()
+            Button("New Collection / Manage…") { onCollections(row) }
+        }
+    }
+
+    // MARK: actions
+
+    func open() {
+        guard let url = URL(string: row.url) ?? URL(string: row.url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "") else {
+            onError("Not an openable URL: \(row.url)")
+            return
+        }
+        if let scheme = row.scheme, scheme == "chrome" || scheme == "chrome-extension" {
+            copy(row.url)
+            onNotice("Chrome-internal page — URL copied; paste it into Chrome's address bar")
+            return
+        }
+        if row.requiresVPN {
+            let vpnClientPath = UserDefaults.standard.string(forKey: BMZ.vpnClientPathKey) ?? ""
+            if !vpnClientPath.isEmpty {
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: vpnClientPath),
+                                                   configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+                onNotice("Launching VPN client, then opening \(row.host ?? "page")…")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSWorkspace.shared.open(url) }
+            } else {
+                onNotice("VPN required — no client configured (gear icon, bottom of sidebar)")
+                NSWorkspace.shared.open(url)
+            }
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func copy(_ s: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(s, forType: .string)
+        onNotice("Copied")
+    }
+
+    private func move(to folder: Int?) {
+        do {
+            try store.move(bookmarkID: row.id, toFolder: folder)
+            var r = row
+            r.folderID = folder
+            onChanged(r)
+            onMoved()
+            onNotice("Moved “\(displayTitle)”")
+        } catch {
+            onError("Move failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func toggleCollection(_ name: String, member: Bool) {
+        do {
+            if member { try store.removeFromCollection(bookmarkID: row.id, name: name) }
+            else { try store.addToCollection(bookmarkID: row.id, name: name) }
+            onNotice(member ? "Removed from “\(name)”" : "Added to “\(name)”")
+        } catch {
+            onError("Collection update failed: \(error.localizedDescription)")
+        }
+    }
+
+    func toggleRemoval() {
+        do {
+            try store.setRemoval(bookmarkID: row.id, !row.markedForRemoval)
+            var r = row
+            r.markedForRemoval.toggle()
+            onChanged(r)
+        } catch {
+            onError("Flag failed: \(error.localizedDescription)")
+        }
+    }
+
+    func toggleVPN() {
+        do {
+            try store.setVPN(bookmarkID: row.id, !row.requiresVPN)
+            var r = row
+            r.requiresVPN.toggle()
+            onChanged(r)
+        } catch {
+            onError("Flag failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func delete() {
+        do {
+            let snap = try store.delete(bookmarkID: row.id)
+            onDeleted(row)
+            let store = self.store, restored = onRestored, fail = onError
+            onUndoable("Deleted “\(displayTitle)”") {
+                do { try store.restore(snap); restored() }
+                catch { fail("Undo failed: \(error.localizedDescription)") }
+            }
+        } catch {
+            onError("Delete failed: \(error.localizedDescription)")
         }
     }
 }
 
 // MARK: - Hover zoom overlay
 
-/// The enlarged page. Lives in the grid's overlay layer, positioned over
-/// the hovered cell, and owns the whole zoom lifecycle: pop on appear,
-/// dwell crawl while the pointer stays, shrink-then-remove on exit. It
-/// covers its cell exactly, so the pointer that armed it lands on it and
-/// keeps it alive; its own hover-exit is the single dismissal path.
+/// The enlarged page: a pure render positioned over the hovered cell. Pops
+/// to hoverScale on appear, crawls to dwellScale after a beat of stillness.
+/// It owns no dismissal — the grid's pointer engine decides when it goes.
 struct HoverZoom: View {
     let row: BookmarkRow
     let store: any LibraryStore
+    let actions: BookmarkActions
     let baseFrame: CGRect
     let hoverScale: CGFloat
     let dwellScale: CGFloat
-    let viewport: CGSize
-    let onChanged: (BookmarkRow) -> Void
-    let onNotice: (String) -> Void
-    let onError: (String) -> Void
-    let onUndoable: (String, @escaping () -> Void) -> Void
-    let onDismiss: () -> Void
+    let anchor: UnitPoint
+    @Binding var zoom: CGFloat
 
-    @State private var zoom: CGFloat = 1
-    @State private var anchor: UnitPoint = .center
     @State private var dwellTask: Task<Void, Never>?
 
     var body: some View {
-        BookmarkTile(
-            row: row,
-            store: store,
-            showStrip: true,
-            onHover: { inside, _ in if !inside { dismiss() } },
-            onChanged: onChanged,
-            onNotice: onNotice,
-            onError: onError,
-            onUndoable: onUndoable
-        )
-        .frame(width: baseFrame.width, height: baseFrame.height)
-        .scaleEffect(zoom, anchor: anchor)
-        .shadow(color: .black.opacity(zoom > 1 ? 0.35 : 0), radius: zoom > 1 ? 18 : 0, y: 4)
-        .position(x: baseFrame.midX, y: baseFrame.midY)
-        .onAppear {
-            // Anchor computed once, for the final dwell size, so the growth
-            // direction never jumps mid-crawl — and edge cells grow inward.
-            anchor = HoverZoom.edgeAwareAnchor(frame: baseFrame, viewport: viewport, zoom: dwellScale)
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { zoom = hoverScale }
-            dwellTask = Task {
-                // Beat of stillness before the crawl starts, so sweeping the
-                // pointer across the sheet doesn't balloon every tile crossed.
-                try? await Task.sleep(for: .milliseconds(600))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 1.8)) { zoom = dwellScale }
+        BookmarkTile(row: row, store: store, showStrip: true, actions: actions)
+            .frame(width: baseFrame.width, height: baseFrame.height)
+            .scaleEffect(zoom, anchor: anchor)
+            .shadow(color: .black.opacity(zoom > 1 ? 0.35 : 0), radius: zoom > 1 ? 18 : 0, y: 4)
+            .position(x: baseFrame.midX, y: baseFrame.midY)
+            .onAppear {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { zoom = hoverScale }
+                dwellTask = Task { @MainActor in
+                    // Beat of stillness before the crawl, so sweeping across the
+                    // sheet doesn't balloon every tile crossed.
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 1.6)) { zoom = dwellScale }
+                }
             }
-        }
-    }
-
-    private func dismiss() {
-        dwellTask?.cancel()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { zoom = 1 }
-        // Let the shrink play before the overlay leaves the tree — removal
-        // mid-animation reads as a flicker.
-        Task {
-            try? await Task.sleep(for: .milliseconds(260))
-            onDismiss()
-        }
+            .onDisappear { dwellTask?.cancel() }
     }
 
     /// Picks the scale anchor that keeps the fully-grown tile inside the
-    /// viewport. Per axis: the anchor point stays fixed while the rest
-    /// grows, so overflow on the leading side is anchor·growth and on the
-    /// trailing side (1−anchor)·growth — clamp the anchor into the band
-    /// where both fit, prefer center, and give up to center when the grown
-    /// tile simply cannot fit (best effort beats a lie).
+    /// viewport: per axis, clamp the anchor into the band where both sides
+    /// fit, prefer center, fall back to center when it simply can't fit.
     static func edgeAwareAnchor(frame: CGRect, viewport: CGSize, zoom: CGFloat) -> UnitPoint {
         guard zoom > 1 else { return .center }
         func axis(lead: CGFloat, trail: CGFloat, grow: CGFloat) -> CGFloat {
             guard grow > 0 else { return 0.5 }
-            let lo = max(0, 1 - trail / grow)   // any lower overflows the trailing edge
-            let hi = min(1, lead / grow)        // any higher overflows the leading edge
+            let lo = max(0, 1 - trail / grow)
+            let hi = min(1, lead / grow)
             guard lo <= hi else { return 0.5 }
             return min(max(0.5, lo), hi)
         }
         return UnitPoint(
-            x: axis(lead: frame.minX, trail: viewport.width - frame.maxX,
-                    grow: frame.width * (zoom - 1)),
-            y: axis(lead: frame.minY, trail: viewport.height - frame.maxY,
-                    grow: frame.height * (zoom - 1)))
+            x: axis(lead: frame.minX, trail: viewport.width - frame.maxX, grow: frame.width * (zoom - 1)),
+            y: axis(lead: frame.minY, trail: viewport.height - frame.maxY, grow: frame.height * (zoom - 1)))
     }
 }
 
@@ -382,28 +648,13 @@ struct HoverZoom: View {
 struct BookmarkTile: View {
     let row: BookmarkRow
     let store: any LibraryStore
-    /// Grid cells pass false (the overlay copy carries the controls);
-    /// the overlay passes true.
+    /// Grid cells pass false; the zoomed overlay copy passes true.
     let showStrip: Bool
-    /// Reports enter/exit plus the cell's current viewport frame, so the
-    /// grid can place the zoom overlay exactly over this cell.
-    let onHover: (Bool, CGRect) -> Void
-    let onChanged: (BookmarkRow) -> Void
-    let onNotice: (String) -> Void
-    let onError: (String) -> Void
-    /// Notice with an Undo button (collection delete).
-    var onUndoable: (String, @escaping () -> Void) -> Void = { _, _ in }
-
-    @AppStorage(BMZ.vpnClientPathKey) private var vpnClientPath = ""
-    @State private var showRename = false
-    @State private var renameText = ""
-    @State private var showCollect = false
-    @State private var frameInViewport: CGRect = .zero
+    let actions: BookmarkActions
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             TileThumbnail(row: row)
-
             caption
             badges
             if showStrip { controlStrip }
@@ -411,27 +662,18 @@ struct BookmarkTile: View {
         .aspectRatio(4.0 / 3.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .contentShape(RoundedRectangle(cornerRadius: 6))
-        // Marked-for-removal reads as "going away" without hiding it — J
-        // still needs to see it to change his mind.
+        // Marked-for-removal reads as "going away" without hiding it.
         .opacity(row.markedForRemoval ? 0.35 : 1)
         .background(GeometryReader { geo in
-            // Frame reporter: kept current across layout AND scroll so the
-            // overlay lands exactly where the cell is, not where it was.
-            Color.clear
-                .onAppear { frameInViewport = geo.frame(in: .named("bmzViewport")) }
-                .onChange(of: geo.frame(in: .named("bmzViewport"))) { _, f in
-                    frameInViewport = f
-                }
+            // Frame reporter — the grid's hover engine hit-tests against these.
+            Color.clear.preference(key: TileFrameKey.self,
+                                   value: [row.id: geo.frame(in: .named("bmzViewport"))])
         })
-        .onHover { inside in onHover(inside, frameInViewport) }
-        .onTapGesture(perform: open)
-        .help(row.url)
+        .onTapGesture { actions.open() }
+        .contextMenu { actions.menu }
     }
 
-    // MARK: Pieces
-
     fileprivate var caption: some View {
-        // Bottom gradient keeps white page snapshots from swallowing the title.
         VStack(alignment: .leading, spacing: 1) {
             Text(row.title.isEmpty ? (row.host ?? row.url) : row.title)
                 .font(.caption.weight(.medium))
@@ -448,24 +690,18 @@ struct BookmarkTile: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [.black.opacity(0.75), .black.opacity(0)],
-                startPoint: .bottom, endPoint: .top)
-        )
+        .background(LinearGradient(colors: [.black.opacity(0.75), .black.opacity(0)],
+                                   startPoint: .bottom, endPoint: .top))
     }
 
     private var badges: some View {
         HStack(spacing: 4) {
             if row.requiresVPN {
                 badge("lock.shield.fill", tint: .orange)
+                    .help("VPN-required — the page is never fetched, so this tile stays a card")
             }
-            if row.markedForRemoval {
-                badge("trash.fill", tint: .red)
-            }
-            if row.dupGroup != nil {
-                badge("doc.on.doc.fill", tint: .blue)
-            }
+            if row.markedForRemoval { badge("trash.fill", tint: .red).help("Marked for removal") }
+            if row.dupGroup != nil { badge("doc.on.doc.fill", tint: .blue).help("Has duplicates") }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(6)
@@ -479,39 +715,30 @@ struct BookmarkTile: View {
             .background(tint.opacity(0.85), in: Circle())
     }
 
-    /// The right-edge menu. Low-opacity, hover-only, vertical — "small and
-    /// inconspicuous" per J, so it never competes with the page itself.
+    /// The right-edge strip on the zoomed copy: the ⋯ opens the full menu
+    /// (the same one right-click gives), plus three one-click shortcuts.
     private var controlStrip: some View {
         VStack(spacing: 6) {
-            stripButton("pencil", help: "Rename") {
-                renameText = row.title
-                showRename = true
+            Menu {
+                actions.menu
+            } label: {
+                Image(systemName: "ellipsis.circle.fill")
+                    .font(.system(size: 14))
+                    .frame(width: 18, height: 18)
             }
-            .popover(isPresented: $showRename, arrowEdge: .trailing) { renamePopover }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("All actions for this bookmark")
 
-            stripButton(row.markedForRemoval ? "arrow.uturn.backward" : "trash",
-                        help: row.markedForRemoval ? "Unmark removal" : "Mark for removal") {
-                toggleRemoval()
-            }
-
-            stripButton(row.requiresVPN ? "lock.open" : "lock.shield",
-                        help: row.requiresVPN ? "Clear VPN flag" : "Flag as VPN-required") {
-                toggleVPN()
-            }
-
-            stripButton("plus.square.on.square", help: "Save to bookmark file…") {
-                showCollect = true
-            }
-            .popover(isPresented: $showCollect, arrowEdge: .trailing) {
-                CollectPopover(row: row, store: store, onNotice: onNotice, onError: onError,
-                               onUndoable: onUndoable)
-            }
+            stripButton("pencil", help: "Rename") { actions.onRename(row) }
+            stripButton(row.markedForRemoval ? "arrow.uturn.backward" : "xmark.bin",
+                        help: row.markedForRemoval ? "Unmark removal" : "Mark for removal") { actions.toggleRemoval() }
+            stripButton("square.stack", help: "Collections…") { actions.onCollections(row) }
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 3)
         .background(.ultraThinMaterial, in: Capsule())
-        // No hover gate: the strip only renders on the overlay copy, which
-        // exists exactly while the tile is hovered.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         .padding(.trailing, 4)
     }
@@ -526,56 +753,41 @@ struct BookmarkTile: View {
         .foregroundStyle(.secondary)
         .help(help)
     }
+}
 
-    private var renamePopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Rename bookmark")
-                .font(.headline)
-            TextField("Title", text: $renameText)
+// MARK: - Rename sheet
+
+struct RenameSheet: View {
+    let row: BookmarkRow
+    let store: any LibraryStore
+    let onChanged: (BookmarkRow) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var manager: LibraryManager
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename bookmark").font(.headline)
+            Text(row.url).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            TextField("Title", text: $text)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 260)
-                .onSubmit(saveRename)
+                .focused($focused)
+                .onSubmit(save)
             HStack {
                 Spacer()
-                Button("Save", action: saveRename)
-                    .keyboardShortcut(.defaultAction)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(14)
+        .padding(20)
+        .frame(width: 440)
+        .onAppear { text = row.title; focused = true }
     }
 
-    // MARK: Actions
-
-    private func open() {
-        guard let url = URL(string: row.url) else {
-            onError("Not an openable URL: \(row.url)")
-            return
-        }
-        if row.requiresVPN {
-            if !vpnClientPath.isEmpty {
-                // Fire the client first, give the tunnel a beat, then hand the
-                // page to the default browser. 2s is not a connection guarantee
-                // — it just wins the race often enough to be useful.
-                NSWorkspace.shared.openApplication(
-                    at: URL(fileURLWithPath: vpnClientPath),
-                    configuration: NSWorkspace.OpenConfiguration()
-                ) { _, _ in }
-                onNotice("Launching VPN client, then opening \(row.host ?? "page")…")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                    NSWorkspace.shared.open(url)
-                }
-            } else {
-                onNotice("VPN required — no client configured (gear icon, bottom of sidebar)")
-                NSWorkspace.shared.open(url)
-            }
-        } else {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func saveRename() {
-        showRename = false
-        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func save() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        defer { dismiss() }
         guard trimmed != row.title else { return }
         do {
             try store.rename(bookmarkID: row.id, to: trimmed)
@@ -583,59 +795,37 @@ struct BookmarkTile: View {
             r.title = trimmed
             onChanged(r)
         } catch {
-            onError("Rename failed: \(error.localizedDescription)")
-        }
-    }
-
-    private func toggleRemoval() {
-        do {
-            try store.setRemoval(bookmarkID: row.id, !row.markedForRemoval)
-            var r = row
-            r.markedForRemoval.toggle()
-            onChanged(r)
-        } catch {
-            onError("Flag failed: \(error.localizedDescription)")
-        }
-    }
-
-    private func toggleVPN() {
-        do {
-            try store.setVPN(bookmarkID: row.id, !row.requiresVPN)
-            var r = row
-            r.requiresVPN.toggle()
-            onChanged(r)
-        } catch {
-            onError("Flag failed: \(error.localizedDescription)")
+            manager.fail("Rename failed: \(error.localizedDescription)")
         }
     }
 }
 
-// MARK: - Collection popover
+// MARK: - Collections panel (sheet)
 
 /// "Save this link in a new bookmark file" — a collection is the staging
 /// area, export writes the actual .html. Kept per-library (in the same DB)
 /// so the file travels with the data it came from.
-struct CollectPopover: View {
+struct CollectionsPanel: View {
     let row: BookmarkRow
     let store: any LibraryStore
     let onNotice: (String) -> Void
     let onError: (String) -> Void
     let onUndoable: (String, @escaping () -> Void) -> Void
+    @Environment(\.dismiss) private var dismiss
 
     @State private var names: [String] = []
     @State private var membership: Set<String> = []
     @State private var newName = ""
-    /// Collection whose trash button was pressed — confirmation is inline
-    /// in the row, because a sheet/alert raised from a popover dismisses it.
     @State private var confirmingDelete: String?
     @State private var memberCounts: [String: Int] = [:]
-    /// Last delete, kept so the popover can undo in place as well as the banner.
     @State private var lastDeleted: (name: String, members: Set<Int>)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Save to bookmark file")
-                .font(.headline)
+            Text("Collections").font(.headline)
+            Text("Tick a collection to put “\(row.title.isEmpty ? (row.host ?? row.url) : row.title)” in it. Export writes a bookmark file any browser can import.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if names.isEmpty {
                 Text("No collections yet — name one below.")
@@ -649,30 +839,22 @@ struct CollectPopover: View {
                                 .font(.caption)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            Button("Cancel") { confirmingDelete = nil }
-                                .controlSize(.small)
-                            Button("Delete", role: .destructive) { deleteCollection(name) }
-                                .controlSize(.small)
+                            Button("Cancel") { confirmingDelete = nil }.controlSize(.small)
+                            Button("Delete", role: .destructive) { deleteCollection(name) }.controlSize(.small)
                         }
                     } else {
                         HStack {
-                            Button {
-                                toggle(name)
-                            } label: {
-                                Label(name, systemImage: membership.contains(name) ? "checkmark.square.fill" : "square")
+                            Button { toggle(name) } label: {
+                                Label("\(name)  (\(memberCounts[name] ?? 0))",
+                                      systemImage: membership.contains(name) ? "checkmark.square.fill" : "square")
                             }
                             .buttonStyle(.plain)
                             Spacer()
-                            Button("Export…") { exportFile(name) }
+                            Button("Export…") { exportFile(name) }.controlSize(.small)
+                            Button { confirmingDelete = name } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
                                 .controlSize(.small)
-                            Button {
-                                confirmingDelete = name
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                            .help("Delete this collection (the bookmarks themselves stay)")
+                                .help("Delete this collection (the bookmarks themselves stay)")
                         }
                     }
                 }
@@ -680,12 +862,9 @@ struct CollectPopover: View {
 
             if let last = lastDeleted {
                 HStack {
-                    Text("Deleted “\(last.name)”")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Deleted “\(last.name)”").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Undo") { restore(last.name, last.members) }
-                        .controlSize(.small)
+                    Button("Undo") { restore(last.name, last.members) }.controlSize(.small)
                 }
             }
 
@@ -694,14 +873,15 @@ struct CollectPopover: View {
             HStack {
                 TextField("New collection name", text: $newName)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
                     .onSubmit(addToNew)
                 Button("Add", action: addToNew)
                     .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(14)
-        .frame(minWidth: 280)
+        .padding(20)
+        .frame(width: 480)
         .task { load() }
     }
 
@@ -757,6 +937,7 @@ struct CollectPopover: View {
                 try store.addToCollection(bookmarkID: row.id, name: name)
                 membership.insert(name)
             }
+            load()
         } catch {
             onError("Collection update failed: \(error.localizedDescription)")
         }

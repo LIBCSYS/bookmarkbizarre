@@ -483,6 +483,132 @@ final class LibraryDB: LibraryStore {
         }
     }
 
+    // MARK: - LibraryStore: move / delete / restore (wave 3)
+
+    func move(bookmarkID: Int, toFolder: Int?) throws {
+        try run("UPDATE bookmarks SET folder_id = ? WHERE id = ?", [.of(toFolder), .int(bookmarkID)])
+    }
+
+    @discardableResult
+    func delete(bookmarkID: Int) throws -> BookmarkSnapshot {
+        let s = try Stmt(db!, """
+            SELECT id, folder_id, position, title, url, scheme, host, path, query, fragment,
+                   norm_url, add_date, last_modified, icon_uri, tags, marked_for_removal, requires_vpn
+            FROM bookmarks WHERE id = ?
+            """)
+        try s.bind([.int(bookmarkID)])
+        guard try s.step() else { throw SQLError(message: "no bookmark with id \(bookmarkID)") }
+        let cs = try Stmt(db!, "SELECT name FROM collections WHERE bookmark_id = ? ORDER BY name")
+        try cs.bind([.int(bookmarkID)])
+        var names: [String] = []
+        while try cs.step() { if let n = cs.colText(0) { names.append(n) } }
+        let snap = BookmarkSnapshot(
+            id: s.colInt(0) ?? bookmarkID, folderID: s.colInt(1), position: s.colInt(2) ?? 0,
+            title: s.colText(3) ?? "", url: s.colText(4) ?? "", scheme: s.colText(5), host: s.colText(6),
+            path: s.colText(7), query: s.colText(8), fragment: s.colText(9),
+            normURL: s.colText(10) ?? "", addDate: s.colInt(11), lastModified: s.colInt(12),
+            iconURI: s.colText(13), tags: s.colText(14),
+            markedForRemoval: (s.colInt(15) ?? 0) == 1, requiresVPN: (s.colInt(16) ?? 0) == 1,
+            collections: names)
+
+        try exec("BEGIN")
+        do {
+            // Memberships first — the FK points at the row we are about to drop.
+            try run("DELETE FROM collections WHERE bookmark_id = ?", [.int(bookmarkID)])
+            try run("DELETE FROM bookmarks WHERE id = ?", [.int(bookmarkID)])
+            try recomputeDupGroup(normURL: snap.normURL)
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
+        return snap
+    }
+
+    func restore(_ b: BookmarkSnapshot) throws {
+        try exec("BEGIN")
+        do {
+            try run("""
+                INSERT INTO bookmarks(id, folder_id, position, title, url, scheme, host, path, query,
+                    fragment, norm_url, add_date, last_modified, icon_uri, tags, marked_for_removal, requires_vpn)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, [.int(b.id), .of(b.folderID), .int(b.position), .text(b.title), .text(b.url),
+                       .of(b.scheme), .of(b.host), .of(b.path), .of(b.query), .of(b.fragment),
+                       .text(b.normURL), .of(b.addDate), .of(b.lastModified), .of(b.iconURI), .of(b.tags),
+                       .of(b.markedForRemoval), .of(b.requiresVPN)])
+            for name in b.collections {
+                try run("INSERT OR IGNORE INTO collections(name, bookmark_id) VALUES(?, ?)",
+                        [.text(name), .int(b.id)])
+            }
+            try recomputeDupGroup(normURL: b.normURL)
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// Same rule as the import pass, scoped to one norm_url: MIN(id) when the
+    /// group still has 2+ members, NULL when it is down to one.
+    private func recomputeDupGroup(normURL: String) throws {
+        try run("""
+            UPDATE bookmarks SET dup_group = CASE
+                WHEN (SELECT COUNT(*) FROM bookmarks b2 WHERE b2.norm_url = ?) > 1
+                THEN (SELECT MIN(b3.id) FROM bookmarks b3 WHERE b3.norm_url = ?)
+                ELSE NULL END
+            WHERE norm_url = ?
+            """, [.text(normURL), .text(normURL), .text(normURL)])
+    }
+
+    // MARK: - LibraryStore: whole-library export (wave 3)
+
+    @discardableResult
+    func exportLibrary(to destination: URL) throws -> Int {
+        let folderRows = try folders()
+        let byParent = Dictionary(grouping: folderRows, by: { $0.parentID })
+        // Every surviving bookmark, grouped by folder, in file order. Marked-
+        // for-removal rows are the ones J decided against — they stay out.
+        let bs = try Stmt(db!, """
+            SELECT folder_id, title, url, add_date, last_modified, icon_uri
+            FROM bookmarks WHERE marked_for_removal = 0 ORDER BY position
+            """)
+        var links: [Int?: [(title: String, url: String, add: Int?, mod: Int?, icon: String?)]] = [:]
+        while try bs.step() {
+            links[bs.colInt(0), default: []].append(
+                (bs.colText(1) ?? "", bs.colText(2) ?? "", bs.colInt(3), bs.colInt(4), bs.colText(5)))
+        }
+        var out = """
+        <!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <!-- This is an automatically generated file.
+             It will be read and overwritten.
+             DO NOT EDIT! -->
+        <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+        <TITLE>Bookmarks</TITLE>
+        <H1>Bookmarks</H1>
+        <DL><p>
+
+        """
+        var count = 0
+        func attr(_ name: String, _ v: Int?) -> String { v.map { " \(name)=\"\($0)\"" } ?? "" }
+        func emit(parent: Int?, indent: String) {
+            for l in links[parent] ?? [] {
+                let icon = l.icon.map { " ICON=\"\(Self.escape($0))\"" } ?? ""
+                out += "\(indent)<DT><A HREF=\"\(Self.escape(l.url))\"\(attr("ADD_DATE", l.add))\(attr("LAST_MODIFIED", l.mod))\(icon)>\(Self.escape(l.title))</A>\n"
+                count += 1
+            }
+            for f in byParent[parent] ?? [] {
+                let toolbar = f.isToolbar ? " PERSONAL_TOOLBAR_FOLDER=\"true\"" : ""
+                out += "\(indent)<DT><H3\(toolbar)>\(Self.escape(f.name))</H3>\n\(indent)<DL><p>\n"
+                emit(parent: f.id, indent: indent + "    ")
+                out += "\(indent)</DL><p>\n"
+            }
+        }
+        emit(parent: nil, indent: "    ")
+        out += "</DL><p>\n"
+        try out.write(to: destination, atomically: true, encoding: .utf8)
+        return count
+    }
+
     /// Escape for both attribute values and element text. & first or the
     /// escapes escape each other.
     private static func escape(_ s: String) -> String {

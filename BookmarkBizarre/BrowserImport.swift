@@ -18,24 +18,49 @@ import CryptoKit
 // MARK: - Kinds & profiles
 
 enum BrowserKind: String, CaseIterable {
-    case chrome, edge, brave, firefox, safari
+    case chrome, chromeCanary, chromeBeta, chromium, edge, brave, vivaldi, arc, opera, firefox, safari
 
     var displayName: String {
         switch self {
-        case .chrome:  return "Chrome"
-        case .edge:    return "Edge"
-        case .brave:   return "Brave"
-        case .firefox: return "Firefox"
-        case .safari:  return "Safari"
+        case .chrome:       return "Chrome"
+        case .chromeCanary: return "Chrome Canary"
+        case .chromeBeta:   return "Chrome Beta"
+        case .chromium:     return "Chromium"
+        case .edge:         return "Edge"
+        case .brave:        return "Brave"
+        case .vivaldi:      return "Vivaldi"
+        case .arc:          return "Arc"
+        case .opera:        return "Opera"
+        case .firefox:      return "Firefox"
+        case .safari:       return "Safari"
         }
     }
+
+    /// Chromium-family profile roots under ~/Library/Application Support.
+    /// Every one keeps <root>/{Default,Profile N}/Bookmarks in the same JSON.
+    var chromiumRoot: String? {
+        switch self {
+        case .chrome:       return "Google/Chrome"
+        case .chromeCanary: return "Google/Chrome Canary"
+        case .chromeBeta:   return "Google/Chrome Beta"
+        case .chromium:     return "Chromium"
+        case .edge:         return "Microsoft Edge"
+        case .brave:        return "BraveSoftware/Brave-Browser"
+        case .vivaldi:      return "Vivaldi"
+        case .arc:          return "Arc/User Data"
+        case .opera:        return "com.operasoftware.Opera"
+        case .firefox, .safari: return nil
+        }
+    }
+
+    var isChromium: Bool { chromiumRoot != nil }
 
     /// SF Symbols only — shipping vendor logos means shipping vendor lawyers.
     var symbolName: String {
         switch self {
-        case .chrome, .edge, .brave: return "globe"
-        case .firefox:               return "flame"
-        case .safari:                return "safari"
+        case .firefox: return "flame"
+        case .safari:  return "safari"
+        default:       return "globe"
         }
     }
 }
@@ -52,7 +77,7 @@ struct BrowserProfile: Identifiable, Hashable {
     /// "Chrome — Default" reads like a warning, not a name.
     var displayLabel: String {
         if kind == .safari { return "Safari" }
-        return profileName == "Default" ? kind.displayName
+        return (profileName == "Default" || !profileName.hasPrefix("Profile ")) ? kind.displayName
                                         : "\(kind.displayName) — \(profileName)"
     }
 }
@@ -85,17 +110,14 @@ enum BrowserImporter {
             .appendingPathComponent("Library/Application Support")
         var out: [BrowserProfile] = []
 
-        // Chromium family: <base>/{Default,Profile N}/Bookmarks
-        let chromiumBases: [(BrowserKind, String)] = [
-            (.chrome, "Google/Chrome"),
-            (.edge,   "Microsoft Edge"),
-            (.brave,  "BraveSoftware/Brave-Browser"),
-        ]
-        for (kind, rel) in chromiumBases {
+        // Chromium family: <root>/{Default,Profile N}/Bookmarks. Opera keeps
+        // its single profile at the root itself, so the root is tried too.
+        for kind in BrowserKind.allCases {
+            guard let rel = kind.chromiumRoot else { continue }
             let base = appSupport.appendingPathComponent(rel)
-            let subdirs = (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []
+            let subdirs = ((try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []) + [base]
             for dir in subdirs
-            where dir.lastPathComponent == "Default" || dir.lastPathComponent.hasPrefix("Profile ") {
+            where dir == base || dir.lastPathComponent == "Default" || dir.lastPathComponent.hasPrefix("Profile ") {
                 let f = dir.appendingPathComponent("Bookmarks")
                 guard fm.fileExists(atPath: f.path) else { continue }
                 out.append(BrowserProfile(kind: kind, profileName: dir.lastPathComponent,
@@ -140,9 +162,6 @@ enum BrowserImporter {
         let parsed: ParseResult
         let data: Data
         switch p.kind {
-        case .chrome, .edge, .brave:
-            data = try readOrExplain(p)
-            parsed = try ChromiumBookmarks.parse(data)
         case .safari:
             data = try readOrExplain(p)
             parsed = try SafariBookmarks.parse(data)
@@ -151,6 +170,9 @@ enum BrowserImporter {
             defer { try? FileManager.default.removeItem(at: snap.dir) }
             data = try Data(contentsOf: snap.db)
             parsed = try FirefoxPlaces.parse(at: snap.db)
+        default:   // every Chromium flavour
+            data = try readOrExplain(p)
+            parsed = try ChromiumBookmarks.parse(data)
         }
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return try Importer.importParsed(parsed,

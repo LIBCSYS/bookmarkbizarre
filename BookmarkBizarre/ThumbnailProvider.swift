@@ -20,8 +20,15 @@ final class ThumbnailProvider {
 
     static let shared = ThumbnailProvider()
 
-    private var memory: [String: NSImage] = [:]
-    private var placeholders: [String: NSImage] = [:]
+    /// Bounded by cost (bytes), not count: 600 uncapped 800×600 captures was
+    /// ~1.1 GB before the old wholesale purge. Disk keeps evicted ones one read away.
+    private let memory: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 200 * 1024 * 1024; return c
+    }()
+    private let placeholders: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c
+    }()
+    private static func cost(_ img: NSImage) -> Int { Int(img.size.width * img.size.height) * 4 }
     /// Continuations waiting on a capture, keyed by cache key. Several tiles
     /// can show the same URL (dup groups!) — all of them get the one capture.
     private var waiters: [String: [CheckedContinuation<NSImage?, Never>]] = [:]
@@ -31,7 +38,9 @@ final class ThumbnailProvider {
     /// would re-burn slots on the same dead hosts.
     private var failed: Set<String> = []
 
-    private let maxConcurrent = 3
+    /// 5 offscreen WebKit pages at once: fills a folder screen in roughly
+    /// half the time of 3 without turning the Mac into a crawler.
+    private let maxConcurrent = 5
 
     // MARK: - Public
 
@@ -39,10 +48,10 @@ final class ThumbnailProvider {
     /// else a deterministic letter card. Shown while capture runs and kept
     /// when capture can't run.
     func placeholder(for row: BookmarkRow) -> NSImage {
-        let key = "ph:" + Self.cacheKey(row.url)
-        if let hit = placeholders[key] { return hit }
+        let key = ("ph:" + Self.cacheKey(row.url)) as NSString
+        if let hit = placeholders.object(forKey: key) { return hit }
         let img = faviconCard(for: row) ?? letterCard(for: row)
-        placeholders[key] = img
+        placeholders.setObject(img, forKey: key, cost: Self.cost(img))
         return img
     }
 
@@ -60,10 +69,10 @@ final class ThumbnailProvider {
         // Keyed on the PAGE, not the saved string: dup-group members that
         // differ only by a utm_ trail or a trailing slash share one capture.
         let key = Self.cacheKey(row.normURL)
-        if let hit = memory[key] { return hit }
+        if let hit = memory.object(forKey: key as NSString) { return hit }
         if failed.contains(key) { return nil }
         if let disk = loadDisk(key) ?? adoptLegacy(rawURL: row.url, as: key) {
-            memory[key] = disk
+            memory.setObject(disk, forKey: key as NSString, cost: Self.cost(disk))
             return disk
         }
 
@@ -117,9 +126,8 @@ final class ThumbnailProvider {
         active[key] = nil
 
         if let image {
-            memory[key] = image
+            memory.setObject(image, forKey: key as NSString, cost: Self.cost(image))
             writeDisk(image, key: key)
-            trimMemoryIfNeeded()
         } else {
             failed.insert(key)
         }
@@ -132,13 +140,6 @@ final class ThumbnailProvider {
             let next = queue.removeFirst()
             start(key: next.key, url: next.url)
         }
-    }
-
-    /// Crude but sufficient cap: a full session over the 6.6k corpus at
-    /// ~400px PNGs would otherwise grow without bound. Disk cache keeps the
-    /// evicted ones one read away.
-    private func trimMemoryIfNeeded() {
-        if memory.count > 600 { memory.removeAll() }
     }
 
     // MARK: - Disk cache
@@ -171,11 +172,16 @@ final class ThumbnailProvider {
         return NSImage(contentsOf: file)
     }
 
+    /// PNG encoding is the slow part (20–50 ms a capture) — off the main
+    /// thread. The TIFF copy is taken here because NSImage isn't Sendable.
     private func writeDisk(_ image: NSImage, key: String) {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: BMZ.thumbnailDirectory.appendingPathComponent(key + ".png"))
+        guard let tiff = image.tiffRepresentation else { return }
+        let dest = BMZ.thumbnailDirectory.appendingPathComponent(key + ".png")
+        Task.detached(priority: .utility) {
+            guard let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { return }
+            try? png.write(to: dest)
+        }
     }
 
     // MARK: - Placeholders
@@ -314,11 +320,15 @@ private final class CaptureJob: NSObject, WKNavigationDelegate {
         super.init()
         webView.navigationDelegate = self
 
-        // Hard stop: a hanging host must give its slot back. 15s covers slow
-        // real pages; anything slower gets the placeholder for the session.
-        let work = DispatchWorkItem { [weak self] in self?.finish(nil) }
+        // Hard stop: a hanging host must give its slot back. A page that got
+        // most of the way there is snapshotted as-is rather than thrown away;
+        // one that never really started yields the placeholder for the session.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.webView.estimatedProgress > 0.4 { self.snapshot() } else { self.finish(nil) }
+        }
         timeoutWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12

@@ -61,8 +61,10 @@ final class LibraryManager: ObservableObject {
             .sorted { ($0.importedAt ?? .distantPast) > ($1.importedAt ?? .distantPast) }
 
         // A stale selection (library file deleted underneath us) falls back to
-        // the newest library rather than leaving a dead detail pane.
-        if let sel = selectedID, !libraries.contains(where: { $0.id == sel }) {
+        // the newest library rather than leaving a dead detail pane — and so
+        // does NO selection: launching into "Select a library" with a library
+        // sitting right there was the first thing J saw on 10-18.
+        if selectedID == nil || !libraries.contains(where: { $0.id == selectedID }) {
             selectedID = libraries.first?.id
         }
         removed = Importer.removedLibraries()

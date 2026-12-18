@@ -83,6 +83,10 @@ struct ContentView: View {
                     }
                     .tag(lib.id)
                     .contextMenu {
+                        Button("Export Library as Bookmarks File…", systemImage: "square.and.arrow.up") {
+                            exportLibrary(lib)
+                        }
+                        Divider()
                         Button("Remove Library…", systemImage: "minus.circle") {
                             pendingRemoval = lib
                         }
@@ -186,19 +190,35 @@ struct ContentView: View {
                 // what prevents library A's grid bleeding into library B.
                 .id(lib.id)
         } else {
-            Text("Select a library")
-                .foregroundStyle(.secondary)
+            VStack(spacing: 12) {
+                Image("Logo").resizable().scaledToFit().frame(width: 220)
+                Text("Select a library").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// The curated library back out as one bookmark file: every folder and
+    /// every bookmark not marked for removal. This is how edits made here
+    /// reach the browser — import the file there.
+    private func exportLibrary(_ lib: LibraryInfo) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.html]
+        panel.nameFieldStringValue = "\(lib.name)-curated.html"
+        panel.title = "Export “\(lib.name)” as a bookmark file"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            let store = try openLibrary(at: lib.fileURL)
+            let n = try store.exportLibrary(to: dest)
+            manager.notice("Exported \(n) bookmarks to \(dest.lastPathComponent) — import that file in your browser")
+        } catch {
+            manager.fail("Export failed: \(error.localizedDescription)")
         }
     }
 
     /// First-launch view. The app owns no data until J hands it a file.
     private var blankSlate: some View {
         VStack(spacing: 14) {
-            Image(systemName: "square.grid.3x3.topleft.filled")
-                .font(.system(size: 56))
-                .foregroundStyle(.tertiary)
-            Text("BookmarkBizarre")
-                .font(.largeTitle.weight(.semibold))
+            Image("Logo").resizable().scaledToFit().frame(width: 300)
             Text("Import a bookmark file to break it into components and browse it as a wall of pages.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
