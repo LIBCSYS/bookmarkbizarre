@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var mode: DetailMode = .grid
     @State private var search = ""
     @State private var showImporter = false
+    @State private var showOpen = false
     // Explorer state: the folder cascade lives in the SIDEBAR (J: "have the
     // folders expand on the left side... Bookmarks Bar first"), so its state
     // lives here at window level, not inside the detail pane.
@@ -35,6 +36,9 @@ struct ContentView: View {
         }
         .overlay(alignment: .top) { bannerLane }
         .task(id: manager.selectedID) { loadFolders() }
+        .sheet(isPresented: $showOpen) {
+            OpenSheet(showImporter: $showImporter).environmentObject(manager)
+        }
         .fileImporter(
             isPresented: $showImporter,
             // Exports are .html, but Firefox occasionally hands out .txt —
@@ -126,11 +130,19 @@ struct ContentView: View {
             Button("Remove Library", role: .destructive) { manager.removeLibrary(lib) }
             Button("Cancel", role: .cancel) {}
         } message: { lib in
-            Text("It leaves the sidebar only. Nothing is deleted: the library database moves to Libraries/Removed (restore it from the Import menu), and your original bookmark file\(lib.sourcePath.isEmpty ? "" : " at \(lib.sourcePath)") is not touched.")
+            Text("It leaves the sidebar only. Nothing is deleted: the library database moves to Libraries/Removed (restore it from Open…), and your original bookmark file\(lib.sourcePath.isEmpty ? "" : " at \(lib.sourcePath)") is not touched.")
         }
         .safeAreaInset(edge: .bottom) {
             HStack {
-                ImportMenu(showImporter: $showImporter)
+                Button {
+                    showOpen = true
+                } label: {
+                    Label("Open…", systemImage: "folder")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .keyboardShortcut("o", modifiers: .command)
+                .help("Browsers on this Mac, bookmark files you have, or browse for one (⌘O)")
                 Spacer()
                 if folderID != nil {
                     // Sidebar-side clear for the folder filter, mirrored by
@@ -219,14 +231,14 @@ struct ContentView: View {
     private var blankSlate: some View {
         VStack(spacing: 14) {
             Image("Logo").resizable().scaledToFit().frame(width: 300)
-            Text("Import a bookmark file to break it into components and browse it as a wall of pages.")
+            Text("Open a browser's bookmarks or a bookmark file to browse it as a wall of pages.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
             Button {
-                showImporter = true
+                showOpen = true
             } label: {
-                Label("Import Bookmark File…", systemImage: "square.and.arrow.down")
+                Label("Open…", systemImage: "folder")
                     .padding(.horizontal, 8)
             }
             .controlSize(.large)
@@ -334,64 +346,6 @@ struct LibraryDetailView: View {
                 manager.fail("Could not open \(library.name): \(error.localizedDescription)")
             }
         }
-    }
-}
-
-// MARK: - Import menu
-
-/// "Import" grew from one button into a menu the moment direct browser pull
-/// landed: a file picker at the top, then one row per detected profile.
-/// Detection re-runs on every open — profiles appear/disappear as browsers
-/// are installed or wiped, and a stale menu would offer dead paths.
-struct ImportMenu: View {
-    @Binding var showImporter: Bool
-    @EnvironmentObject private var manager: LibraryManager
-    @State private var profiles: [BrowserProfile] = []
-
-    var body: some View {
-        Menu {
-            Button {
-                showImporter = true
-            } label: {
-                Label("Import Bookmark File…", systemImage: "doc.badge.plus")
-            }
-
-            if !manager.removed.isEmpty {
-                Divider()
-                Menu("Restore Removed Library", systemImage: "arrow.uturn.backward.circle") {
-                    ForEach(manager.removed, id: \.self) { url in
-                        Button(Self.displayName(url)) { manager.restoreLibrary(url) }
-                    }
-                }
-            }
-
-            if !profiles.isEmpty {
-                Divider()
-                ForEach(profiles) { p in
-                    Button {
-                        manager.importBrowser(p)
-                    } label: {
-                        // Unreadable (Safari without Full Disk Access) stays
-                        // clickable on purpose: the resulting error carries
-                        // the fix instructions, a disabled row explains nothing.
-                        Label(p.readable ? p.displayLabel
-                                         : "\(p.displayLabel) — needs Full Disk Access",
-                              systemImage: p.kind.symbolName)
-                    }
-                }
-            }
-        } label: {
-            Label("Import…", systemImage: "square.and.arrow.down")
-        }
-        .onAppear { profiles = BrowserImporter.detectProfiles() }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-    }
-
-    /// "bookmarks_9_18_26__5fdb9af8.removed-17…" → "bookmarks_9_18_26"
-    static func displayName(_ url: URL) -> String {
-        let stem = url.deletingPathExtension().lastPathComponent
-        return stem.components(separatedBy: "__").first ?? stem
     }
 }
 

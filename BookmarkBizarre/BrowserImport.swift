@@ -18,7 +18,7 @@ import CryptoKit
 // MARK: - Kinds & profiles
 
 enum BrowserKind: String, CaseIterable {
-    case chrome, chromeCanary, chromeBeta, chromium, edge, brave, vivaldi, arc, opera, firefox, safari
+    case chrome, chromeCanary, chromeBeta, chromium, edge, brave, vivaldi, arc, opera, firefox, tor, safari
 
     var displayName: String {
         switch self {
@@ -32,7 +32,46 @@ enum BrowserKind: String, CaseIterable {
         case .arc:          return "Arc"
         case .opera:        return "Opera"
         case .firefox:      return "Firefox"
+        case .tor:          return "Tor Browser"
         case .safari:       return "Safari"
+        }
+    }
+
+    /// Where the Firefox-family profiles live (places.sqlite per profile).
+    var firefoxRoot: String? {
+        switch self {
+        case .firefox: return "Firefox/Profiles"
+        case .tor:     return "TorBrowser-Data/Browser"
+        default:       return nil
+        }
+    }
+
+    /// App bundle names, for "installed on this Mac" — /Applications and
+    /// ~/Applications. Firefox Developer Edition is a separate app but keeps
+    /// its profile under Firefox/Profiles, so it shows as a Firefox profile.
+    var appBundleNames: [String] {
+        switch self {
+        case .chrome:       return ["Google Chrome"]
+        case .chromeCanary: return ["Google Chrome Canary"]
+        case .chromeBeta:   return ["Google Chrome Beta"]
+        case .chromium:     return ["Chromium"]
+        case .edge:         return ["Microsoft Edge"]
+        case .brave:        return ["Brave Browser"]
+        case .vivaldi:      return ["Vivaldi"]
+        case .arc:          return ["Arc"]
+        case .opera:        return ["Opera"]
+        case .firefox:      return ["Firefox", "Firefox Developer Edition"]
+        case .tor:          return ["Tor Browser"]
+        case .safari:       return ["Safari"]
+        }
+    }
+
+    var isInstalled: Bool {
+        let fm = FileManager.default
+        let roots = ["/Applications", "/System/Applications",
+                     fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+        return appBundleNames.contains { name in
+            roots.contains { fm.fileExists(atPath: "\($0)/\(name).app") }
         }
     }
 
@@ -49,7 +88,7 @@ enum BrowserKind: String, CaseIterable {
         case .vivaldi:      return "Vivaldi"
         case .arc:          return "Arc/User Data"
         case .opera:        return "com.operasoftware.Opera"
-        case .firefox, .safari: return nil
+        case .firefox, .tor, .safari: return nil
         }
     }
 
@@ -59,6 +98,7 @@ enum BrowserKind: String, CaseIterable {
     var symbolName: String {
         switch self {
         case .firefox: return "flame"
+        case .tor:     return "network.badge.shield.half.filled"
         case .safari:  return "safari"
         default:       return "globe"
         }
@@ -126,19 +166,23 @@ enum BrowserImporter {
             }
         }
 
-        // Firefox: Profiles/<salt>.<name>/places.sqlite. The salt prefix is
-        // random per install — identity is the part after the first dot.
-        let ffRoot = appSupport.appendingPathComponent("Firefox/Profiles")
-        let ffDirs = (try? fm.contentsOfDirectory(at: ffRoot, includingPropertiesForKeys: nil)) ?? []
-        for dir in ffDirs.sorted(by: { $0.path < $1.path }) {
-            let f = dir.appendingPathComponent("places.sqlite")
-            guard fm.fileExists(atPath: f.path) else { continue }
-            let raw = dir.lastPathComponent
-            let parts = raw.split(separator: ".", maxSplits: 1)
-            let name = parts.count == 2 ? String(parts[1]) : raw
-            out.append(BrowserProfile(kind: .firefox, profileName: name,
-                                      bookmarkFileURL: f,
-                                      readable: fm.isReadableFile(atPath: f.path)))
+        // Firefox family: <root>/<salt>.<name>/places.sqlite. The salt prefix
+        // is random per install — identity is the part after the first dot.
+        // Tor Browser is Firefox underneath, in its own data folder.
+        for kind in BrowserKind.allCases {
+            guard let rel = kind.firefoxRoot else { continue }
+            let ffRoot = appSupport.appendingPathComponent(rel)
+            let ffDirs = (try? fm.contentsOfDirectory(at: ffRoot, includingPropertiesForKeys: nil)) ?? []
+            for dir in ffDirs.sorted(by: { $0.path < $1.path }) {
+                let f = dir.appendingPathComponent("places.sqlite")
+                guard fm.fileExists(atPath: f.path) else { continue }
+                let raw = dir.lastPathComponent
+                let parts = raw.split(separator: ".", maxSplits: 1)
+                let name = parts.count == 2 ? String(parts[1]) : raw
+                out.append(BrowserProfile(kind: kind, profileName: name,
+                                          bookmarkFileURL: f,
+                                          readable: fm.isReadableFile(atPath: f.path)))
+            }
         }
 
         // Safari: listed unconditionally — every Mac has it, and under a TCC
@@ -165,7 +209,7 @@ enum BrowserImporter {
         case .safari:
             data = try readOrExplain(p)
             parsed = try SafariBookmarks.parse(data)
-        case .firefox:
+        case .firefox, .tor:
             let snap = try FirefoxPlaces.snapshot(of: p.bookmarkFileURL)
             defer { try? FileManager.default.removeItem(at: snap.dir) }
             data = try Data(contentsOf: snap.db)
@@ -183,6 +227,24 @@ enum BrowserImporter {
             into: directory,
             extraMeta: ["source_kind": p.kind.rawValue,
                         "source_profile": p.profileName])
+    }
+
+    /// How many bookmarks a profile holds right now, for the Open sheet.
+    /// Parses the live file (a copy, for Firefox) and counts — nothing is
+    /// imported or written. nil = unreadable (Safari without Full Disk Access).
+    static func quickCount(_ p: BrowserProfile) -> Int? {
+        do {
+            switch p.kind {
+            case .safari:
+                return try SafariBookmarks.parse(try Data(contentsOf: p.bookmarkFileURL)).bookmarks.count
+            case .firefox, .tor:
+                let snap = try FirefoxPlaces.snapshot(of: p.bookmarkFileURL)
+                defer { try? FileManager.default.removeItem(at: snap.dir) }
+                return try FirefoxPlaces.parse(at: snap.db).bookmarks.count
+            default:
+                return try ChromiumBookmarks.parse(try Data(contentsOf: p.bookmarkFileURL)).bookmarks.count
+            }
+        } catch { return nil }
     }
 
     private static func readOrExplain(_ p: BrowserProfile) throws -> Data {

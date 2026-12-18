@@ -9,11 +9,23 @@ something you can actually see: a borderless grid of live page tiles you can
 hover to enlarge, click to open, and curate in place. Import six thousand
 bookmarks; find the forty you still care about.
 
-## What it does (v0.3.0)
+## What it does (0.00.004)
 
-- **Import from anywhere** — pull straight from installed browser profiles
-  (Chrome / Edge / Brave JSON, Firefox `places.sqlite`, Safari plist*), or
-  open any `NETSCAPE-Bookmark-file-1` HTML export
+- **Open…** (⌘O) — one sheet lists every browser installed on this Mac with
+  each profile's live bookmark count (Chrome, Canary, Beta, Chromium, Edge,
+  Brave, Vivaldi, Arc, Opera, Firefox incl. Developer Edition, Tor Browser,
+  Safari\*), the bookmark files already on the Mac (Spotlight finds exports by
+  their Netscape marker, so nobody has to know a path), libraries you removed
+  (one click back), and Browse… for anything else. The search covers only your
+  home folder, runs only while the sheet is open, and nothing leaves the Mac
+- **Every bookmark is an object** — right-click a tile (or the ⋯ on the zoomed
+  copy): Open, Copy URL / Title / Markdown, Rename, Move to Folder, Collections,
+  VPN flag, Mark for removal, Delete with Undo
+- **Hover that behaves** — position-based zoom: grows under a still pointer,
+  follows the pointer across tiles, lets go when you move off, scroll wheel
+  works everywhere and the tile under the pointer resolves after a scroll
+- **Export Library** — right-click a library: the curated tree back out as one
+  bookmarks file your browser imports
 - **One SQLite per library** — each import becomes its own database in
   `~/Library/Application Support/BookmarkBizarre/Libraries/`, every bookmark
   broken into components: folder tree, title, URL split into
@@ -41,7 +53,7 @@ bookmarks; find the forty you still care about.
   and a one-click clear chip
 - **Remove Library** — right-click a library (or press Delete): it leaves the
   sidebar, its database is parked in `Libraries/Removed`, the original export
-  is untouched; Undo or *Import → Restore Removed Library* brings it back
+  is untouched; Undo or *Open… → Restore* brings it back
 - **Shared thumbnails** — captures are keyed on the normalized URL (case,
   default ports, trailing slash, utm_/fbclid/gclid, fragment), so cosmetic
   duplicates share one picture; existing captures are re-keyed on first launch
@@ -87,7 +99,8 @@ CryptoKit, and the system SQLite3 only.
 |---|---|---|
 | `Models.swift` | contract | shared types + `LibraryStore` protocol — the one file both layers obey |
 | `NetscapeParser.swift` | data | line-scanner for the not-actually-HTML export format |
-| `BrowserImport.swift` | data | direct profile readers: Chrome-family JSON, Firefox places.sqlite, Safari plist |
+| `BrowserImport.swift` | data | profile detection + readers: Chromium JSON, Firefox/Tor places.sqlite, Safari plist; installed-app check; live counts |
+| `OpenSheet.swift` | ui | the Open… sheet: browsers, files on this Mac (Spotlight), removed libraries, Browse… |
 | `SQLiteStore.swift` | data | schema, import transaction, dup grouping, inventory SQL, collection export |
 | `Headless.swift` | data | `--import` CLI path |
 | `LibraryManager.swift` | ui | sidebar state, import flow, rescan |
